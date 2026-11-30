@@ -80,29 +80,38 @@ def _measured_disk_bytes(paths):
     return sum(_allocated_size(path) for path in paths)
 
 
-def _run_process(command, log_file, args, measured_paths, samples):
+def _run_process(
+    command,
+    log_file,
+    resource_file,
+    phase,
+    args,
+    measured_paths,
+    samples,
+):
     process = subprocess.Popen(
         command,
         stdout=log_file,
         stderr=subprocess.STDOUT,
     )
-    samples["last_cpu_ticks"] = None
-    samples["last_cpu_sample"] = time.perf_counter()
     while process.poll() is None:
         memory, cpu_ticks = _process_tree_usage(process.pid)
-        if memory:
-            samples["memory"].append(memory)
         now = time.perf_counter()
-        previous_cpu_ticks = samples["last_cpu_ticks"]
-        previous_cpu_sample = samples["last_cpu_sample"]
-        if previous_cpu_ticks is not None and now > previous_cpu_sample:
-            elapsed = now - previous_cpu_sample
-            cpu_seconds = max(cpu_ticks - previous_cpu_ticks, 0) / os.sysconf(
-                "SC_CLK_TCK"
+        resource_file.write(
+            json.dumps(
+                {
+                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    "elapsed_seconds": round(now - samples["started"], 3),
+                    "phase": phase,
+                    "pid": process.pid,
+                    "process_tree_rss_bytes": memory if memory else None,
+                    "process_tree_cpu_ticks": cpu_ticks if memory else None,
+                    "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
+                }
             )
-            samples["cpu_percent"].append(cpu_seconds / elapsed * 100)
-        samples["last_cpu_ticks"] = cpu_ticks
-        samples["last_cpu_sample"] = now
+            + "\n"
+        )
+        resource_file.flush()
         if now - samples["last_disk_sample"] >= args.disk_sample_interval:
             samples["disk"].append(_measured_disk_bytes(measured_paths))
             samples["last_disk_sample"] = now
@@ -249,6 +258,7 @@ def main(argv=None):
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     log_path = report_dir / f"{run_id}.log"
     report_path = report_dir / f"{run_id}.json"
+    resource_path = report_dir / f"{run_id}.resources.jsonl"
 
     try:
         previous_metrics_mtime = args.metrics_file.stat().st_mtime_ns
@@ -260,19 +270,24 @@ def main(argv=None):
     started = time.perf_counter()
     samples = {
         "disk": disk_samples,
-        "memory": [],
-        "cpu_percent": [],
-        "last_cpu_ticks": None,
-        "last_cpu_sample": started,
         "last_disk_sample": started,
+        "started": started,
     }
     pass_results = []
 
-    with log_path.open("wb") as log_file:
+    with log_path.open("wb") as log_file, resource_path.open(
+        "w", encoding="utf-8"
+    ) as resource_file:
         exit_code = 0
         if not args.skip_crawler:
             exit_code = _run_process(
-                command, log_file, args, measured_paths, samples
+                command,
+                log_file,
+                resource_file,
+                "crawler",
+                args,
+                measured_paths,
+                samples,
             )
 
         if exit_code == 0 and not args.skip_s2:
@@ -281,6 +296,8 @@ def main(argv=None):
                 code = _run_process(
                     S2_COMMAND + ["--summary-file", str(summary_path)],
                     log_file,
+                    resource_file,
+                    f"s2_pass_{pass_number}",
                     args,
                     measured_paths,
                     samples,
@@ -317,6 +334,7 @@ def main(argv=None):
         "exit_code": exit_code,
         "success": exit_code == 0,
         "log_file": str(log_path),
+        "resource_samples_file": str(resource_path),
         "command": command,
         "s2_command": S2_COMMAND,
         "s2_max_passes": args.s2_max_passes,
@@ -343,41 +361,6 @@ def main(argv=None):
             ),
         },
         "resource_usage": {
-            "cpu": {
-                "peak_process_tree_percent_of_one_core": (
-                    round(max(samples["cpu_percent"]), 2)
-                    if samples["cpu_percent"]
-                    else None
-                ),
-                "average_process_tree_percent_of_one_core": (
-                    round(
-                        sum(samples["cpu_percent"])
-                        / len(samples["cpu_percent"]),
-                        2,
-                    )
-                    if samples["cpu_percent"]
-                    else None
-                ),
-                "sample_count": len(samples["cpu_percent"]),
-                "target_sample_interval_seconds": args.sample_interval,
-            },
-            "memory": {
-                "peak_process_tree_rss_bytes": (
-                    max(samples["memory"]) if samples["memory"] else None
-                ),
-                "peak_process_tree_rss_mib": (
-                    round(max(samples["memory"]) / (1024 * 1024), 2)
-                    if samples["memory"]
-                    else None
-                ),
-                "average_process_tree_rss_bytes": (
-                    round(sum(samples["memory"]) / len(samples["memory"]))
-                    if samples["memory"]
-                    else None
-                ),
-                "sample_count": len(samples["memory"]),
-                "target_sample_interval_seconds": args.sample_interval,
-            },
             "disk": {
                 "measured_paths": [str(path) for path in measured_paths],
                 "peak_allocated_bytes": max(disk_samples),
@@ -398,7 +381,10 @@ def main(argv=None):
     )
     temporary_report.replace(report_path)
     print(json.dumps(report, indent=2, ensure_ascii=False))
-    print(f"\nLog: {log_path}\nReport: {report_path}")
+    print(
+        f"\nLog: {log_path}\nResource samples: {resource_path}"
+        f"\nReport: {report_path}"
+    )
     return exit_code
 
 
