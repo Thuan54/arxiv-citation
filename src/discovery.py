@@ -1,5 +1,6 @@
 
 import re
+import time
 import xml.etree.ElementTree as ET
 
 import requests
@@ -58,6 +59,7 @@ def iter_id_batches():
 
 def discover_batch(batch):
     """Discover versions for one bounded batch of paper IDs."""
+    batch_started_at = time.perf_counter()
     batch_label = f"{batch[0]} (+{len(batch) - 1})" if batch else None
     monitor.state(
         "discovery",
@@ -134,7 +136,7 @@ def discover_batch(batch):
             continue
 
         versions = [f"v{i}" for i in range(1, latest + 1)]
-        initialize_paper(arxiv_id, versions)
+        initialize_paper(arxiv_id, versions, started_at=batch_started_at)
 
         metrics.inc("papers_discovered")
         metrics.inc("versions_scheduled", len(versions))
@@ -149,15 +151,16 @@ def discover_batch(batch):
 
 def iter_version_tasks():
     """Yield version tasks without retaining the full task list."""
-    for batch in iter_id_batches():
-        try:
-            yield from discover_batch(batch)
-            monitor.completed("discovery_batches")
+    with metrics.measure("entry_discovery"):
+        for batch in iter_id_batches():
+            try:
+                yield from discover_batch(batch)
+                monitor.completed("discovery_batches")
 
-        except Exception as exc:
-            metrics.inc("discovery_batches_failed")
+            except Exception as exc:
+                metrics.inc("discovery_batches_failed")
 
-            for arxiv_id in batch:
-                log_failure(arxiv_id, "Discovery", exc)
+                for arxiv_id in batch:
+                    log_failure(arxiv_id, "Discovery", exc)
 
     logger.info("Discovery finished")

@@ -4,6 +4,7 @@ import threading
 import time
 from collections import defaultdict
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from config import METRICS_FILE, NUM_EXTRACTORS
@@ -16,6 +17,7 @@ class Metrics:
     def __init__(self, output_path: Path):
         self.output_path = output_path
         self.started = time.perf_counter()
+        self.started_at = datetime.now(timezone.utc)
         self.lock = threading.Lock()
         self.counts = defaultdict(int)
         self.timings = defaultdict(
@@ -69,6 +71,10 @@ class Metrics:
             }
 
         result = {
+            "started_at": self.started_at.isoformat(timespec="seconds"),
+            "completed_at": datetime.now(timezone.utc).isoformat(
+                timespec="seconds"
+            ),
             "elapsed_seconds": round(elapsed, 3),
             "extractor_backend": "thread",
             "extractor_workers": NUM_EXTRACTORS,

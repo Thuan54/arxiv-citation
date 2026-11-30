@@ -1,9 +1,11 @@
 import json
 import threading
+import time
 
 from config import JSONL_FILE
     
 from logger import get_logger
+from metric import metrics
 
 _lock = threading.Lock()
 _write_lock = threading.Lock()
@@ -11,7 +13,7 @@ _papers = {}
 logger = get_logger(__name__)
 
 
-def initialize_paper(arxiv_id, versions):
+def initialize_paper(arxiv_id, versions, started_at=None):
     with _lock:
         _papers[arxiv_id] = {
             "expected": set(versions),
@@ -28,6 +30,9 @@ def initialize_paper(arxiv_id, versions):
             },
             "metadata_done": set(),
             "source_done": set(),
+            "started_at": (
+                time.perf_counter() if started_at is None else started_at
+            ),
         }
 
 
@@ -64,12 +69,13 @@ def _finish_if_ready(arxiv_id):
         "arxiv_id": arxiv_id,
         "versions": [paper["versions"][version] for version in ordered],
     }
+    started_at = paper["started_at"]
 
     del _papers[arxiv_id]
-    return record
+    return record, started_at
 
 
-def _write_record(record):
+def _write_record(record, started_at):
     JSONL_FILE.parent.mkdir(parents=True, exist_ok=True)
 
     with _write_lock:
@@ -77,6 +83,11 @@ def _write_record(record):
             file.write(
                 json.dumps(record, ensure_ascii=False) + "\n"
             )
+
+    metrics.record_timing(
+        "paper_processing",
+        time.perf_counter() - started_at,
+    )
 
     logger.info(
         "Paper %s (%s versions) written to %s",
@@ -97,10 +108,10 @@ def set_metadata(arxiv_id, version, metadata, status=None):
         paper["versions"][version]["metadata_status"] = status
         paper["metadata_done"].add(version)
 
-        record = _finish_if_ready(arxiv_id)
+        completed = _finish_if_ready(arxiv_id)
 
-    if record is not None:
-        _write_record(record)
+    if completed is not None:
+        _write_record(*completed)
 
 
 def set_source(
@@ -120,7 +131,7 @@ def set_source(
         item["source_status"] = status
         paper["source_done"].add(version)
 
-        record = _finish_if_ready(arxiv_id)
+        completed = _finish_if_ready(arxiv_id)
 
-    if record is not None:
-        _write_record(record)
+    if completed is not None:
+        _write_record(*completed)

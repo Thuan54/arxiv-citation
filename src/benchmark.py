@@ -1,0 +1,280 @@
+"""Run the crawler while recording end-to-end time and resource usage."""
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import time
+
+
+DEFAULT_COMMAND = [sys.executable, "src/crawler.py"]
+DEFAULT_METRICS_FILE = Path("data/metadata/metrics.json")
+DEFAULT_MEASURE_PATHS = [Path("data")]
+
+
+def _utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _process_tree_rss_bytes(root_pid):
+    parent_by_pid = {}
+    rss_by_pid = {}
+    page_size = os.sysconf("SC_PAGE_SIZE")
+
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+
+        pid = int(entry.name)
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as process_stat:
+                fields = process_stat.read().rsplit(")", 1)[1].split()
+            parent_by_pid[pid] = int(fields[1])
+
+            with open(f"/proc/{pid}/statm", encoding="utf-8") as memory_stat:
+                rss_pages = int(memory_stat.read().split()[1])
+            rss_by_pid[pid] = rss_pages * page_size
+        except FileNotFoundError:
+            continue
+
+    if root_pid not in parent_by_pid:
+        return 0
+
+    descendants = {root_pid}
+    for pid in parent_by_pid:
+        parent = parent_by_pid[pid]
+        while parent in parent_by_pid and parent not in descendants:
+            parent = parent_by_pid[parent]
+        if parent == root_pid or parent in descendants:
+            descendants.add(pid)
+
+    return sum(rss_by_pid.get(pid, 0) for pid in descendants)
+
+
+def _allocated_size(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return 0
+
+    allocated = getattr(info, "st_blocks", (info.st_size + 511) // 512) * 512
+    if not stat.S_ISDIR(info.st_mode):
+        return allocated
+
+    for entry in os.scandir(path):
+        allocated += _allocated_size(Path(entry.path))
+    return allocated
+
+
+def _measured_disk_bytes(paths):
+    return sum(_allocated_size(path) for path in paths)
+
+
+def summarize_pipeline_metrics(metrics_data):
+    timings = metrics_data.get("timings", {})
+    counters = metrics_data.get("counters", {})
+    paper_timing = timings.get("paper_processing", {})
+    discovery_timing = timings.get("entry_discovery", {})
+    paper_count = paper_timing.get("calls", 0)
+    wall_seconds = metrics_data.get("elapsed_seconds")
+
+    return {
+        "papers_discovered": counters.get("papers_discovered", 0),
+        "papers_processed": paper_count,
+        "paper_processing_total_seconds": paper_timing.get("total_seconds"),
+        "average_seconds_per_paper": paper_timing.get("average_seconds"),
+        "maximum_seconds_per_paper": paper_timing.get("max_seconds"),
+        "entry_discovery_seconds": discovery_timing.get("total_seconds"),
+        "pipeline_elapsed_seconds": wall_seconds,
+        "papers_per_minute": (
+            round(paper_count * 60 / wall_seconds, 3)
+            if wall_seconds and paper_count
+            else None
+        ),
+    }
+
+
+def _load_fresh_metrics(path, previous_mtime_ns):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+
+    if previous_mtime_ns is not None and info.st_mtime_ns <= previous_mtime_ns:
+        return None
+
+    with path.open(encoding="utf-8") as metrics_file:
+        return json.load(metrics_file)
+
+
+def _build_parser():
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run the crawler (or a command) and save a log plus a "
+            "JSON performance report."
+        )
+    )
+    parser.add_argument(
+        "--report-dir",
+        type=Path,
+        default=Path("benchmark-results"),
+        help="Directory for timestamped .log and .json files.",
+    )
+    parser.add_argument(
+        "--metrics-file",
+        type=Path,
+        default=DEFAULT_METRICS_FILE,
+        help="Crawler metrics JSON file to include in the analysis.",
+    )
+    parser.add_argument(
+        "--measure-path",
+        type=Path,
+        action="append",
+        dest="measure_paths",
+        help=(
+            "File or directory to include in disk usage measurements. "
+            "Can be repeated; defaults to data/."
+        ),
+    )
+    parser.add_argument(
+        "--sample-interval",
+        type=float,
+        default=1.0,
+        help="Target interval in seconds for RAM samples.",
+    )
+    parser.add_argument(
+        "--disk-sample-interval",
+        type=float,
+        default=10.0,
+        help="Target interval in seconds for disk usage samples.",
+    )
+    parser.add_argument(
+        "command",
+        nargs=argparse.REMAINDER,
+        help="Command to benchmark, after --. Defaults to src/crawler.py.",
+    )
+    return parser
+
+
+def main(argv=None):
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if args.sample_interval <= 0:
+        parser.error("--sample-interval must be greater than zero")
+    if args.disk_sample_interval <= 0:
+        parser.error("--disk-sample-interval must be greater than zero")
+
+    command = args.command
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        command = DEFAULT_COMMAND
+
+    measured_paths = args.measure_paths or DEFAULT_MEASURE_PATHS
+    report_dir = args.report_dir
+    report_dir.mkdir(parents=True, exist_ok=True)
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    log_path = report_dir / f"{run_id}.log"
+    report_path = report_dir / f"{run_id}.json"
+
+    try:
+        previous_metrics_mtime = args.metrics_file.stat().st_mtime_ns
+    except FileNotFoundError:
+        previous_metrics_mtime = None
+
+    disk_samples = [_measured_disk_bytes(measured_paths)]
+    started_at = _utc_now()
+    started = time.perf_counter()
+    last_disk_sample = started
+    rss_samples = []
+
+    with log_path.open("wb") as log_file:
+        process = subprocess.Popen(
+            command,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+        while True:
+            if process.poll() is not None:
+                break
+
+            rss_sample = _process_tree_rss_bytes(process.pid)
+            if rss_sample:
+                rss_samples.append(rss_sample)
+            now = time.perf_counter()
+            if now - last_disk_sample >= args.disk_sample_interval:
+                disk_samples.append(_measured_disk_bytes(measured_paths))
+                last_disk_sample = now
+            if process.poll() is not None:
+                break
+            time.sleep(args.sample_interval)
+        exit_code = process.wait()
+
+    elapsed_seconds = time.perf_counter() - started
+    completed_at = _utc_now()
+    final_disk_bytes = _measured_disk_bytes(measured_paths)
+    disk_samples.append(final_disk_bytes)
+    pipeline_metrics = _load_fresh_metrics(
+        args.metrics_file,
+        previous_metrics_mtime,
+    )
+
+    report = {
+        "run_id": run_id,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "command": command,
+        "exit_code": exit_code,
+        "success": exit_code == 0,
+        "log_file": str(log_path),
+        "performance": {
+            "end_to_end_wall_seconds": round(elapsed_seconds, 3),
+            "pipeline": (
+                summarize_pipeline_metrics(pipeline_metrics)
+                if pipeline_metrics is not None
+                else None
+            ),
+        },
+        "resource_usage": {
+            "memory": {
+                "peak_process_tree_rss_bytes": (
+                    max(rss_samples) if rss_samples else None
+                ),
+                "average_process_tree_rss_bytes": (
+                    round(sum(rss_samples) / len(rss_samples))
+                    if rss_samples
+                    else None
+                ),
+                "sample_count": len(rss_samples),
+                "target_sample_interval_seconds": args.sample_interval,
+            },
+            "disk": {
+                "measured_paths": [str(path) for path in measured_paths],
+                "peak_allocated_bytes": max(disk_samples),
+                "average_allocated_bytes": round(
+                    sum(disk_samples) / len(disk_samples)
+                ),
+                "final_allocated_bytes": final_disk_bytes,
+                "sample_count": len(disk_samples),
+                "target_sample_interval_seconds": args.disk_sample_interval,
+            },
+        },
+    }
+
+    temporary_report = report_path.with_suffix(".json.tmp")
+    temporary_report.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    temporary_report.replace(report_path)
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    print(f"\nLog: {log_path}\nReport: {report_path}")
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
