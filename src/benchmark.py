@@ -21,9 +21,10 @@ def _utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _process_tree_rss_bytes(root_pid):
+def _process_tree_usage(root_pid):
     parent_by_pid = {}
     rss_by_pid = {}
+    cpu_ticks_by_pid = {}
     page_size = os.sysconf("SC_PAGE_SIZE")
 
     for entry in os.scandir("/proc"):
@@ -35,6 +36,7 @@ def _process_tree_rss_bytes(root_pid):
             with open(f"/proc/{pid}/stat", encoding="utf-8") as process_stat:
                 fields = process_stat.read().rsplit(")", 1)[1].split()
             parent_by_pid[pid] = int(fields[1])
+            cpu_ticks_by_pid[pid] = int(fields[11]) + int(fields[12])
 
             with open(f"/proc/{pid}/statm", encoding="utf-8") as memory_stat:
                 rss_pages = int(memory_stat.read().split()[1])
@@ -43,7 +45,7 @@ def _process_tree_rss_bytes(root_pid):
             continue
 
     if root_pid not in parent_by_pid:
-        return 0
+        return 0, 0
 
     descendants = {root_pid}
     for pid in parent_by_pid:
@@ -53,7 +55,10 @@ def _process_tree_rss_bytes(root_pid):
         if parent == root_pid or parent in descendants:
             descendants.add(pid)
 
-    return sum(rss_by_pid.get(pid, 0) for pid in descendants)
+    return (
+        sum(rss_by_pid.get(pid, 0) for pid in descendants),
+        sum(cpu_ticks_by_pid.get(pid, 0) for pid in descendants),
+    )
 
 
 def _allocated_size(path):
@@ -81,11 +86,23 @@ def _run_process(command, log_file, args, measured_paths, samples):
         stdout=log_file,
         stderr=subprocess.STDOUT,
     )
+    samples["last_cpu_ticks"] = None
+    samples["last_cpu_sample"] = time.perf_counter()
     while process.poll() is None:
-        memory = _process_tree_rss_bytes(process.pid)
+        memory, cpu_ticks = _process_tree_usage(process.pid)
         if memory:
             samples["memory"].append(memory)
         now = time.perf_counter()
+        previous_cpu_ticks = samples["last_cpu_ticks"]
+        previous_cpu_sample = samples["last_cpu_sample"]
+        if previous_cpu_ticks is not None and now > previous_cpu_sample:
+            elapsed = now - previous_cpu_sample
+            cpu_seconds = max(cpu_ticks - previous_cpu_ticks, 0) / os.sysconf(
+                "SC_CLK_TCK"
+            )
+            samples["cpu_percent"].append(cpu_seconds / elapsed * 100)
+        samples["last_cpu_ticks"] = cpu_ticks
+        samples["last_cpu_sample"] = now
         if now - samples["last_disk_sample"] >= args.disk_sample_interval:
             samples["disk"].append(_measured_disk_bytes(measured_paths))
             samples["last_disk_sample"] = now
@@ -244,6 +261,9 @@ def main(argv=None):
     samples = {
         "disk": disk_samples,
         "memory": [],
+        "cpu_percent": [],
+        "last_cpu_ticks": None,
+        "last_cpu_sample": started,
         "last_disk_sample": started,
     }
     pass_results = []
@@ -323,9 +343,32 @@ def main(argv=None):
             ),
         },
         "resource_usage": {
+            "cpu": {
+                "peak_process_tree_percent_of_one_core": (
+                    round(max(samples["cpu_percent"]), 2)
+                    if samples["cpu_percent"]
+                    else None
+                ),
+                "average_process_tree_percent_of_one_core": (
+                    round(
+                        sum(samples["cpu_percent"])
+                        / len(samples["cpu_percent"]),
+                        2,
+                    )
+                    if samples["cpu_percent"]
+                    else None
+                ),
+                "sample_count": len(samples["cpu_percent"]),
+                "target_sample_interval_seconds": args.sample_interval,
+            },
             "memory": {
                 "peak_process_tree_rss_bytes": (
                     max(samples["memory"]) if samples["memory"] else None
+                ),
+                "peak_process_tree_rss_mib": (
+                    round(max(samples["memory"]) / (1024 * 1024), 2)
+                    if samples["memory"]
+                    else None
                 ),
                 "average_process_tree_rss_bytes": (
                     round(sum(samples["memory"]) / len(samples["memory"]))
