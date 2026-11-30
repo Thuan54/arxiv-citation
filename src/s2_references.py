@@ -14,6 +14,7 @@ After enrichment, normalized tables are exported.
 import argparse
 import json
 from collections import Counter
+from pathlib import Path
 
 import requests
 
@@ -51,6 +52,11 @@ def main():
                         help="look papers up and report, but do not write")
     parser.add_argument("--include-empty", action="store_true",
                         help="also retry papers whose list came back empty")
+    parser.add_argument(
+        "--summary-file",
+        type=Path,
+        help="write JSON counts for benchmark retry orchestration",
+    )
     args = parser.parse_args()
 
     if not JSONL_FILE.exists():
@@ -93,6 +99,7 @@ def main():
     session.close()
 
     recovered = 0
+    references_recovered = 0
     outcome = Counter()
     for arxiv_id, result in results.items():
         status, references, venue, error = result
@@ -117,6 +124,7 @@ def main():
             continue
 
         recovered += 1
+        references_recovered += len(references)
         outcome["recovered" if references else "found, but no references listed"] += 1
         enrichments[arxiv_id] = {
             "arxiv_id": arxiv_id,
@@ -124,12 +132,22 @@ def main():
             "venue": venue if VENUE_FROM_S2_FALLBACK else None,
         }
 
+    summary = {
+        "papers_total": total,
+        "papers_eligible": len(todo),
+        "papers_looked_up": len(results),
+        "papers_updated": recovered,
+        "references_updated": references_recovered,
+        "papers_unresolved": max(0, len(todo) - recovered),
+        "outcomes": dict(outcome),
+    }
     print(f"Updated {recovered} papers")
     for reason, count in outcome.most_common():
         print(f"  {count:6d}  {reason}")
 
     if args.dry_run:
         print("(dry run: nothing written)")
+        _write_summary(args.summary_file, summary)
         return
 
     S2_REFERENCES_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -140,6 +158,14 @@ def main():
     tmp_file.replace(S2_REFERENCES_FILE)
     print(f"Wrote {S2_REFERENCES_FILE}")
     print(f"Exported tables: {export_tables()}")
+    _write_summary(args.summary_file, summary)
+
+
+def _write_summary(path, summary):
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

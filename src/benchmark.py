@@ -14,6 +14,7 @@ import time
 DEFAULT_COMMAND = [sys.executable, "src/crawler.py"]
 DEFAULT_METRICS_FILE = Path("data/metadata/metrics.json")
 DEFAULT_MEASURE_PATHS = [Path("data")]
+S2_COMMAND = [sys.executable, "src/s2_references.py"]
 
 
 def _utc_now():
@@ -72,6 +73,37 @@ def _allocated_size(path):
 
 def _measured_disk_bytes(paths):
     return sum(_allocated_size(path) for path in paths)
+
+
+def _run_process(command, log_file, args, measured_paths, samples):
+    process = subprocess.Popen(
+        command,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    while process.poll() is None:
+        memory = _process_tree_rss_bytes(process.pid)
+        if memory:
+            samples["memory"].append(memory)
+        now = time.perf_counter()
+        if now - samples["last_disk_sample"] >= args.disk_sample_interval:
+            samples["disk"].append(_measured_disk_bytes(measured_paths))
+            samples["last_disk_sample"] = now
+        time.sleep(args.sample_interval)
+    return process.wait()
+
+
+def run_s2_passes(run_pass, max_passes):
+    """Retry unresolved S2 lookups up to a finite number of passes."""
+    if max_passes < 1:
+        raise ValueError("max_passes must be at least one")
+    results = []
+    for pass_number in range(1, max_passes + 1):
+        result = run_pass(pass_number)
+        results.append(result)
+        if result["papers_unresolved"] == 0:
+            break
+    return results
 
 
 def summarize_pipeline_metrics(metrics_data):
@@ -153,6 +185,22 @@ def _build_parser():
         help="Target interval in seconds for disk usage samples.",
     )
     parser.add_argument(
+        "--s2-max-passes",
+        type=int,
+        default=5,
+        help="Maximum number of Semantic Scholar enrichment passes.",
+    )
+    parser.add_argument(
+        "--skip-crawler",
+        action="store_true",
+        help="Retry S2 references for the existing crawl without rerunning it.",
+    )
+    parser.add_argument(
+        "--skip-s2",
+        action="store_true",
+        help="Benchmark only the crawler or the supplied command.",
+    )
+    parser.add_argument(
         "command",
         nargs=argparse.REMAINDER,
         help="Command to benchmark, after --. Defaults to src/crawler.py.",
@@ -167,6 +215,8 @@ def main(argv=None):
         parser.error("--sample-interval must be greater than zero")
     if args.disk_sample_interval <= 0:
         parser.error("--disk-sample-interval must be greater than zero")
+    if args.s2_max_passes < 1:
+        parser.error("--s2-max-passes must be at least one")
 
     command = args.command
     if command and command[0] == "--":
@@ -174,8 +224,10 @@ def main(argv=None):
     if not command:
         command = DEFAULT_COMMAND
 
-    measured_paths = args.measure_paths or DEFAULT_MEASURE_PATHS
-    report_dir = args.report_dir
+    measured_paths = [path.resolve() for path in (
+        args.measure_paths or DEFAULT_MEASURE_PATHS
+    )]
+    report_dir = args.report_dir.resolve()
     report_dir.mkdir(parents=True, exist_ok=True)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     log_path = report_dir / f"{run_id}.log"
@@ -189,30 +241,44 @@ def main(argv=None):
     disk_samples = [_measured_disk_bytes(measured_paths)]
     started_at = _utc_now()
     started = time.perf_counter()
-    last_disk_sample = started
-    rss_samples = []
+    samples = {
+        "disk": disk_samples,
+        "memory": [],
+        "last_disk_sample": started,
+    }
+    pass_results = []
 
     with log_path.open("wb") as log_file:
-        process = subprocess.Popen(
-            command,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-        )
-        while True:
-            if process.poll() is not None:
-                break
+        exit_code = 0
+        if not args.skip_crawler:
+            exit_code = _run_process(
+                command, log_file, args, measured_paths, samples
+            )
 
-            rss_sample = _process_tree_rss_bytes(process.pid)
-            if rss_sample:
-                rss_samples.append(rss_sample)
-            now = time.perf_counter()
-            if now - last_disk_sample >= args.disk_sample_interval:
-                disk_samples.append(_measured_disk_bytes(measured_paths))
-                last_disk_sample = now
-            if process.poll() is not None:
-                break
-            time.sleep(args.sample_interval)
-        exit_code = process.wait()
+        if exit_code == 0 and not args.skip_s2:
+            def run_pass(pass_number):
+                summary_path = report_dir / f"{run_id}.s2-{pass_number}.json"
+                code = _run_process(
+                    S2_COMMAND + ["--summary-file", str(summary_path)],
+                    log_file,
+                    args,
+                    measured_paths,
+                    samples,
+                )
+                if code:
+                    raise subprocess.CalledProcessError(code, S2_COMMAND)
+                with summary_path.open(encoding="utf-8") as summary_file:
+                    result = json.load(summary_file)
+                result["pass"] = pass_number
+                result["summary_file"] = str(summary_path)
+                return result
+
+            try:
+                pass_results = run_s2_passes(
+                    run_pass, args.s2_max_passes
+                )
+            except subprocess.CalledProcessError as exc:
+                exit_code = exc.returncode
 
     elapsed_seconds = time.perf_counter() - started
     completed_at = _utc_now()
@@ -227,10 +293,27 @@ def main(argv=None):
         "run_id": run_id,
         "started_at": started_at,
         "completed_at": completed_at,
-        "command": command,
+        "command": None if args.skip_crawler else command,
         "exit_code": exit_code,
         "success": exit_code == 0,
         "log_file": str(log_path),
+        "command": command,
+        "s2_command": S2_COMMAND,
+        "s2_max_passes": args.s2_max_passes,
+        "s2_passes": pass_results,
+        "s2_papers_updated_total": sum(
+            result["papers_updated"] for result in pass_results
+        ),
+        "s2_references_updated_total": sum(
+            result.get("references_updated", 0) for result in pass_results
+        ),
+        "s2_unresolved_after_final_pass": (
+            pass_results[-1]["papers_unresolved"] if pass_results else None
+        ),
+        "s2_complete": (
+            pass_results[-1]["papers_unresolved"] == 0
+            if pass_results else None
+        ),
         "performance": {
             "end_to_end_wall_seconds": round(elapsed_seconds, 3),
             "pipeline": (
@@ -242,14 +325,14 @@ def main(argv=None):
         "resource_usage": {
             "memory": {
                 "peak_process_tree_rss_bytes": (
-                    max(rss_samples) if rss_samples else None
+                    max(samples["memory"]) if samples["memory"] else None
                 ),
                 "average_process_tree_rss_bytes": (
-                    round(sum(rss_samples) / len(rss_samples))
-                    if rss_samples
+                    round(sum(samples["memory"]) / len(samples["memory"]))
+                    if samples["memory"]
                     else None
                 ),
-                "sample_count": len(rss_samples),
+                "sample_count": len(samples["memory"]),
                 "target_sample_interval_seconds": args.sample_interval,
             },
             "disk": {
