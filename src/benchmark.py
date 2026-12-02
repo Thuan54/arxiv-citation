@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 
+from analyze_crawl import analyze_crawl
+
 
 DEFAULT_COMMAND = [sys.executable, "src/crawler.py"]
 DEFAULT_METRICS_FILE = Path("data/metadata/metrics.json")
@@ -97,24 +99,26 @@ def _run_process(
     while process.poll() is None:
         memory, cpu_ticks = _process_tree_usage(process.pid)
         now = time.perf_counter()
+        disk_bytes = None
+        if now - samples["last_disk_sample"] >= args.disk_sample_interval:
+            disk_bytes = _measured_disk_bytes(measured_paths)
+            samples["disk"].append(disk_bytes)
+            samples["last_disk_sample"] = now
         resource_file.write(
             json.dumps(
                 {
                     "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                     "elapsed_seconds": round(now - samples["started"], 3),
                     "phase": phase,
-                    "pid": process.pid,
                     "process_tree_rss_bytes": memory if memory else None,
                     "process_tree_cpu_ticks": cpu_ticks if memory else None,
                     "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
+                    "disk_allocated_bytes": disk_bytes,
                 }
             )
             + "\n"
         )
         resource_file.flush()
-        if now - samples["last_disk_sample"] >= args.disk_sample_interval:
-            samples["disk"].append(_measured_disk_bytes(measured_paths))
-            samples["last_disk_sample"] = now
         time.sleep(args.sample_interval)
     return process.wait()
 
@@ -360,6 +364,7 @@ def main(argv=None):
                 else None
             ),
         },
+        "crawl_analysis": analyze_crawl(),
         "resource_usage": {
             "disk": {
                 "measured_paths": [str(path) for path in measured_paths],

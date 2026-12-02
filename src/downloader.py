@@ -7,7 +7,12 @@ from pathlib import Path
 import requests
 
 
-from config import DOWNLOAD_TIMEOUT, RAW_DIR, USER_AGENT
+from config import (
+    DOWNLOAD_TIMEOUT,
+    RAW_DIR,
+    SOURCE_FILTER_VERSION,
+    USER_AGENT,
+)
     
 from helper import log_failure, format_error
 from monitor import monitor
@@ -186,6 +191,8 @@ def download_task(worker_id, task, extraction_queue, session):
     if (
         destination.is_dir()
         and (destination / ".complete").is_file()
+        and (destination / ".complete").read_bytes()
+        == SOURCE_FILTER_VERSION.encode("utf-8")
     ):
         monitor.state(
             f"downloader-{worker_id}",

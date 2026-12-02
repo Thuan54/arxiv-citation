@@ -23,6 +23,8 @@ def initialize_paper(arxiv_id, versions, started_at=None):
                     "metadata": None,
                     "metadata_status": None,
                     "latex_source_path": None,
+                    "source_size_before_filter_bytes": None,
+                    "source_size_after_filter_bytes": None,
                     # Filled by the post-crawl Semantic Scholar enrichment.
                     "s2_references": None,
                 }
@@ -119,6 +121,9 @@ def set_source(
     version,
     path,
     status=None,
+    *,
+    size_before_source_filter_bytes=None,
+    size_after_source_filter_bytes=None,
 ):
     with _lock:
         paper = _papers.get(arxiv_id)
@@ -129,6 +134,12 @@ def set_source(
         item = paper["versions"][version]
         item["latex_source_path"] = path
         item["source_status"] = status
+        item["source_size_before_filter_bytes"] = (
+            size_before_source_filter_bytes
+        )
+        item["source_size_after_filter_bytes"] = (
+            size_after_source_filter_bytes
+        )
         paper["source_done"].add(version)
 
         completed = _finish_if_ready(arxiv_id)

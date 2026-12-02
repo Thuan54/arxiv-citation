@@ -7,7 +7,7 @@ import time
 import traceback
 from pathlib import Path
 
-from config import RAW_DIR, IMAGE_EXTENSIONS
+from config import RAW_DIR, SOURCE_FILTER_VERSION
     
 from downloader import STOP
 from helper import log_failure, format_error, relative_source_path
@@ -21,9 +21,8 @@ logger = get_logger(__name__)
 
 
 TEX_SUFFIXES = {".tex", ".ltx"}
-BBL_SUFFIX = ".bbl"
 BIB_SUFFIX = ".bib"
-TEXT_SUFFIXES = TEX_SUFFIXES | {BBL_SUFFIX, BIB_SUFFIX}
+TEXT_SUFFIXES = TEX_SUFFIXES | {BIB_SUFFIX}
 
 
 # ---------------------------------------------------------------------------
@@ -40,11 +39,19 @@ def safe_extract(archive, destination):
     extract_kwargs = (
         {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
     )
+    skipped = 0
+    size_before = 0
 
     for member in archive.getmembers():
         if not (member.isreg() or member.isdir()):
             metrics.inc("archive_members_skipped")
             continue
+
+        if member.isreg():
+            size_before += member.size
+            if Path(member.name).suffix.lower() not in TEXT_SUFFIXES:
+                skipped += 1
+                continue
 
         target = (root / member.name).resolve()
 
@@ -60,6 +67,13 @@ def safe_extract(archive, destination):
             logger.warning(
                 "Could not extract %s: %s", member.name, format_error(exc)
             )
+    metrics.inc("source_files_skipped", skipped)
+    size_after = sum(
+        path.stat().st_size
+        for path in root.rglob("*")
+        if path.is_file() and path.suffix.lower() in TEXT_SUFFIXES
+    )
+    return skipped, size_before, size_after
 
 
 def extract_source(tmp_path, staging_dir):
@@ -68,7 +82,7 @@ def extract_source(tmp_path, staging_dir):
     if tarfile.is_tarfile(tmp_path):
         # Full tar archive: preserve the directory hierarchy.
         with tarfile.open(tmp_path, "r:*") as archive:
-            safe_extract(archive, staging)
+            return safe_extract(archive, staging)
 
     elif is_gzip_file(tmp_path):
         # Single gzip-compressed file, such as main.tex.
@@ -78,21 +92,19 @@ def extract_source(tmp_path, staging_dir):
             content = source.read()
 
         if content.startswith(b"%PDF"):
-            # PDF-only submission: no TeX source exists.
-            filename = Path(filename).with_suffix(".pdf").name
+            metrics.inc("source_files_skipped")
+            return 1, len(content), 0
         elif Path(filename).suffix.lower() not in TEXT_SUFFIXES:
             # The gzip header name may lack an extension; retain it as TeX.
             filename += ".tex"
 
         (staging / filename).write_bytes(content)
+        return 0, len(content), len(content)
 
     else:
         raise ValueError(
             f"Unsupported source format: {tmp_path}"
         )
-
-    return remove_images(staging)
-
 
 def is_gzip_file(path):
     try:
@@ -133,20 +145,6 @@ def get_gzip_original_filename(path):
     return None
 
 
-def remove_images(directory):
-    removed = 0
-
-    for root, _, files in os.walk(directory):
-        for filename in files:
-            if Path(filename).suffix.lower() in IMAGE_EXTENSIONS:
-                Path(root, filename).unlink(missing_ok=True)
-                removed += 1
-  
-    metrics.inc("files_removed", removed)
-    return removed
-    
-
-
 def _extract_item(item, worker_name, track=True):
     """Extract and publish one source, returning serializable results."""
     task = item["task"]
@@ -165,6 +163,8 @@ def _extract_item(item, worker_name, track=True):
     stage = "initialization"
     timings = {}
     files_removed = 0
+    size_before = None
+    size_after = None
     extracted = False
     error = None
     restore_error = None
@@ -173,6 +173,11 @@ def _extract_item(item, worker_name, track=True):
         # A previously completed extraction can be reused.
         if item["reused"]:
             source_path = relative_source_path(destination)
+            size_after = sum(
+                path.stat().st_size
+                for path in destination.rglob("*")
+                if path.is_file() and path.suffix.lower() in TEXT_SUFFIXES
+            )
             status = "success"
         else:
             stage = "extract_archive"
@@ -190,14 +195,20 @@ def _extract_item(item, worker_name, track=True):
 
             started = time.perf_counter()
             try:
-                files_removed = extract_source(tmp_path, staging_dir)
+                files_removed, size_before, size_after = extract_source(
+                    tmp_path,
+                    staging_dir,
+                )
             finally:
                 timings["source_extraction"] = (
                     time.perf_counter() - started
                 )
 
             # Publish only after the archive has been safely extracted.
-            (Path(staging_dir) / ".complete").touch()
+            (Path(staging_dir) / ".complete").write_text(
+                SOURCE_FILTER_VERSION,
+                encoding="utf-8",
+            )
             stage = "publish"
             if track:
                 monitor.state(
@@ -276,6 +287,8 @@ def _extract_item(item, worker_name, track=True):
         "status": status,
         "timings": timings,
         "files_removed": files_removed,
+        "size_before_source_filter_bytes": size_before,
+        "size_after_source_filter_bytes": size_after,
         "extracted": extracted,
         "error": error,
         "restore_error": restore_error,
@@ -292,6 +305,12 @@ def _complete_extraction(result):
         version,
         result["source_path"],
         result["status"],
+        size_before_source_filter_bytes=(
+            result["size_before_source_filter_bytes"]
+        ),
+        size_after_source_filter_bytes=(
+            result["size_after_source_filter_bytes"]
+        ),
     )
     metrics.inc("files_removed", result["files_removed"])
     for name, elapsed in result["timings"].items():
