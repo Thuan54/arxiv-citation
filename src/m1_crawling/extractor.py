@@ -148,8 +148,7 @@ def remove_images(directory):
             if Path(filename).suffix.lower() in IMAGE_EXTENSIONS:
                 Path(root, filename).unlink(missing_ok=True)
                 removed += 1
-  
-    metrics.inc("files_removed", removed)
+
     return removed
     
 

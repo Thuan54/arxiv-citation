@@ -1,5 +1,6 @@
 
 import re
+import time
 import xml.etree.ElementTree as ET
 
 import requests
@@ -28,6 +29,7 @@ from state import initialize_paper
 
 API_URL = "https://export.arxiv.org/api/query"
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
+MAX_DISCOVERY_ATTEMPTS = 3
 logger = get_logger(__name__)
 
 
@@ -68,38 +70,57 @@ def iter_id_batches():
 def discover_batch(batch):
     """Discover versions for one bounded batch of paper IDs."""
     batch_label = f"{batch[0]} (+{len(batch) - 1})" if batch else None
-    monitor.state(
-        "discovery",
-        "waiting_for_rate_limiter",
-        task=batch_label,
-        batch_size=len(batch),
-    )
-    with arxiv_limiter.request("api"):
-      monitor.state(
-          "discovery",
-          "api_request",
-          task=batch_label,
-          batch_size=len(batch),
-      )
-      with metrics.measure("discovery_api"):
-          response = requests.get(
-              API_URL,
-              params={
-                  "id_list": ",".join(batch),
-                  "max_results": len(batch),
-              },
-              headers={"User-Agent": USER_AGENT},
-              timeout=API_TIMEOUT,
-          )
-          response.raise_for_status()
+    root = None
+    for attempt in range(1, MAX_DISCOVERY_ATTEMPTS + 1):
+        try:
+            monitor.state(
+                "discovery",
+                "waiting_for_rate_limiter",
+                task=batch_label,
+                batch_size=len(batch),
+                attempt=attempt,
+            )
+            with arxiv_limiter.request("api"):
+                monitor.state(
+                    "discovery",
+                    "api_request",
+                    task=batch_label,
+                    batch_size=len(batch),
+                    attempt=attempt,
+                )
+                with metrics.measure("discovery_api"):
+                    response = requests.get(
+                        API_URL,
+                        params={
+                            "id_list": ",".join(batch),
+                            "max_results": len(batch),
+                        },
+                        headers={"User-Agent": USER_AGENT},
+                        timeout=API_TIMEOUT,
+                    )
+                    response.raise_for_status()
 
-    monitor.state(
-        "discovery",
-        "parsing_response",
-        task=batch_label,
-        batch_size=len(batch),
-    )
-    root = ET.fromstring(response.text)
+            monitor.state(
+                "discovery",
+                "parsing_response",
+                task=batch_label,
+                batch_size=len(batch),
+                attempt=attempt,
+            )
+            root = ET.fromstring(response.text)
+            break
+        except (requests.exceptions.RequestException, ET.ParseError) as exc:
+            if attempt < MAX_DISCOVERY_ATTEMPTS:
+                logger.warning(
+                    "Discovery batch attempt %d/%d failed (%s): %s",
+                    attempt,
+                    MAX_DISCOVERY_ATTEMPTS,
+                    batch_label,
+                    exc,
+                )
+                time.sleep(attempt * 2)
+            else:
+                raise
     latest_versions = {}
 
     for entry in root.findall("atom:entry", ATOM_NS):

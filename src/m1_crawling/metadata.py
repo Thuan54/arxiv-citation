@@ -1,3 +1,4 @@
+import time
 import xml.etree.ElementTree as ET
 import requests
 
@@ -20,6 +21,7 @@ from state import set_metadata
 API_URL = "https://export.arxiv.org/api/query"
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
 ARXIV_NS = {"arxiv": "http://arxiv.org/schemas/atom"}
+MAX_METADATA_ATTEMPTS = 3
 logger = get_logger(__name__)
 
 def fetch_metadata_batch(tasks):
@@ -31,37 +33,58 @@ def fetch_metadata_batch(tasks):
   )
 
   try:
-      monitor.state(
-          "metadata-worker",
-          "waiting_for_rate_limiter",
-          task=batch_label,
-          batch_size=len(tasks),
-      )
-      with arxiv_limiter.request("api"):
-        monitor.state(
-            "metadata-worker",
-            "api_request",
-            task=batch_label,
-            batch_size=len(tasks),
-        )
-        with metrics.measure("metadata_batch"):
-            response = requests.get(
-                API_URL,
-                params={
-                    "id_list": ",".join(expected),
-                    "max_results": len(expected),
-                },
-                headers={"User-Agent": USER_AGENT},
-                timeout=API_TIMEOUT,
-            )
-            response.raise_for_status()
-            monitor.state(
-                "metadata-worker",
-                "parsing_response",
-                task=batch_label,
-                batch_size=len(tasks),
-            )
-            root = ET.fromstring(response.text)
+      root = None
+      last_exc = None
+      for attempt in range(1, MAX_METADATA_ATTEMPTS + 1):
+          try:
+              monitor.state(
+                  "metadata-worker",
+                  "waiting_for_rate_limiter",
+                  task=batch_label,
+                  batch_size=len(tasks),
+                  attempt=attempt,
+              )
+              with arxiv_limiter.request("api"):
+                  monitor.state(
+                      "metadata-worker",
+                      "api_request",
+                      task=batch_label,
+                      batch_size=len(tasks),
+                      attempt=attempt,
+                  )
+                  with metrics.measure("metadata_batch"):
+                      response = requests.get(
+                          API_URL,
+                          params={
+                              "id_list": ",".join(expected),
+                              "max_results": len(expected),
+                          },
+                          headers={"User-Agent": USER_AGENT},
+                          timeout=API_TIMEOUT,
+                      )
+                      response.raise_for_status()
+                      monitor.state(
+                          "metadata-worker",
+                          "parsing_response",
+                          task=batch_label,
+                          batch_size=len(tasks),
+                          attempt=attempt,
+                      )
+                      root = ET.fromstring(response.text)
+              break
+          except (requests.exceptions.RequestException, ET.ParseError) as exc:
+              last_exc = exc
+              if attempt < MAX_METADATA_ATTEMPTS:
+                  logger.warning(
+                      "Metadata batch attempt %d/%d failed (%s): %s",
+                      attempt,
+                      MAX_METADATA_ATTEMPTS,
+                      batch_label,
+                      exc,
+                  )
+                  time.sleep(attempt * 2)
+              else:
+                  raise last_exc
       returned = set()
 
       for entry in root.findall("atom:entry", ATOM_NS):
