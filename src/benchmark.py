@@ -43,7 +43,7 @@ def _process_tree_usage(root_pid):
             with open(f"/proc/{pid}/statm", encoding="utf-8") as memory_stat:
                 rss_pages = int(memory_stat.read().split()[1])
             rss_by_pid[pid] = rss_pages * page_size
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
 
     if root_pid not in parent_by_pid:
