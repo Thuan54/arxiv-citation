@@ -123,6 +123,7 @@ def main():
     ]
 
     # Start consumers before the producer to avoid queue deadlocks.
+    metrics.start_resource_tracking(phase="crawler", ram_interval=1.0, disk_interval=10.0)
     metadata_thread.start()
 
     for worker in extraction_threads:

@@ -18,6 +18,7 @@ except ImportError:
     
 from downloader import STOP
 from helper import log_failure, format_error, relative_source_path
+from src.m1_crawling.metric import dir_size_bytes, metrics
 from logger import get_logger
 from metric import metrics
 from monitor import monitor
@@ -141,6 +142,7 @@ def get_gzip_original_filename(path):
 
 
 def remove_images(directory):
+    bytes_before = dir_size_bytes(Path(directory))
     removed = 0
 
     for root, _, files in os.walk(directory):
@@ -148,6 +150,9 @@ def remove_images(directory):
             if Path(filename).suffix.lower() in IMAGE_EXTENSIONS:
                 Path(root, filename).unlink(missing_ok=True)
                 removed += 1
+
+    bytes_after = dir_size_bytes(Path(directory))
+    metrics.record_size_change(bytes_before, bytes_after)
 
     return removed
     
