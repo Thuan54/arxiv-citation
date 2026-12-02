@@ -382,7 +382,10 @@ def _label_year(label: Optional[str]) -> Optional[int]:
         return None
     m = re.search(r"\(\s*((?:1[5-9]|20)\d\d)[a-z]?\s*\)", label) or \
         re.search(r"\}\s*\{\s*((?:1[5-9]|20)\d\d)[a-z]?\s*\}\s*$", label)
-    return int(m.group(1)) if m else None
+    if not m:
+        return None
+    yr = int(m.group(1))
+    return yr if yr <= MAX_YEAR else None
 
 
 def _label_surname(label: Optional[str]) -> Optional[str]:
@@ -893,7 +896,7 @@ def parse_generic(body: str, raw: str, label: Optional[str]) -> Entry:
     if len(blocks) >= 2:                                   # plainnat-like
         authors_raw, title_raw, rest = blocks[0], blocks[1], blocks[2:]
         m = re.search(r"[\s,]+\(?((?:1[5-9]|20)\d\d)[a-z]?\)?\s*\.?\s*$", authors_raw)
-        if m:
+        if m and int(m.group(1)) <= MAX_YEAR:
             year_hint, authors_raw = int(m.group(1)), authors_raw[:m.start()]
         entry.authors, entry.et_al = parse_authors(authors_raw)
 
@@ -940,7 +943,7 @@ def parse_generic(body: str, raw: str, label: Optional[str]) -> Entry:
                 _venue_from_text(entry, ("in " + one[emph[0]:]) if has_in else one[emph[0]:])
             else:
                 m_yr = re.search(r"[\s,]+\(?((?:1[5-9]|20)\d\d)[a-z]?\)?\s*$", authors_raw)
-                if m_yr:
+                if m_yr and int(m_yr.group(1)) <= MAX_YEAR:
                     year_hint, authors_raw = int(m_yr.group(1)), authors_raw[:m_yr.start()]
                 entry.authors, entry.et_al = parse_authors(authors_raw)
 
@@ -961,13 +964,13 @@ def parse_generic(body: str, raw: str, label: Optional[str]) -> Entry:
                 else:
                     f["title"] = tidy(emph_clean, title=True)
                     _venue_from_text(entry, after_raw)
-        elif apa and "," in apa.group("a"):
+        elif apa and "," in apa.group("a") and int(apa.group("y")) <= MAX_YEAR:
             year_hint = int(apa.group("y"))
             entry.authors, entry.et_al = parse_authors(apa.group("a"))
             parts = re.split(r"(?<![A-Z])\.\s+(?=[A-Z\\{])", apa.group("r"), maxsplit=1)
             f["title"] = tidy(clean(parts[0]), title=True)
             _venue_from_text(entry, parts[1] if len(parts) > 1 else "")
-        elif astro and not re.search(r"(?<![A-Z])\.\s+[A-Z][a-z]", clean(astro.group("a"))):
+        elif astro and int(astro.group("y")) <= MAX_YEAR and not re.search(r"(?<![A-Z])\.\s+[A-Z][a-z]", clean(astro.group("a"))):
             # aastex: "Authors, 2020, \apj, 1, 2"
             year_hint = int(astro.group("y"))
             entry.authors, entry.et_al = parse_authors(astro.group("a"))

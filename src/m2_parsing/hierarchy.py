@@ -457,6 +457,17 @@ class _HierarchyParser:
                 continue
 
             if next_match is heading:
+                before_hdr = text[max(0, heading.start() - 80):heading.start()]
+                if re.search(
+                    r"\\(?:re|provide)?newcommand\*?\s*(?:\{[^{}]*\}|\\[A-Za-z@]+)"
+                    r"\s*(?:\[\d+\])?\s*(?:\[[^\]]*\])?\s*\{\s*$"
+                    r"|\\(?:[gex]?def|let)\s*\\[A-Za-z@]+[^{]*\{\s*$",
+                    before_hdr,
+                ):
+                    _, end = _command_argument(text, heading.end())
+                    cursor = max(end, heading.end())
+                    prose_start = cursor
+                    continue
                 level = HEADING_LEVELS[heading.group(1)]
                 title, end = _command_argument(text, heading.end())
                 if end == heading.end():
@@ -615,37 +626,65 @@ def build_publication(arxiv_id, version_sources):
     element_ids = {}
     id_counters = defaultdict(int)
     version_element_counts = defaultdict(int)
+    parents_by_ver = defaultdict(lambda: defaultdict(set))
+
+    def _mint_element(kind, content):
+        id_counters[kind] += 1
+        prefix = {
+            "document": "root",
+            "heading": "h",
+            "paragraph": "p",
+            "sentence": "s",
+            "formula": "f",
+            "figure": "g",
+            "list": "l",
+            "list_item": "i",
+        }.get(kind, "n")
+        element_id = f"{arxiv_id.replace('/', '-')}#{prefix}{id_counters[kind]}"
+        element_rows.append({
+            "element_id": element_id,
+            "arxiv_id": arxiv_id,
+            "kind": kind,
+            "content": content,
+        })
+        return element_id
+
+    def _is_ancestor(ver, target_id, start_id):
+        pmap = parents_by_ver[ver]
+        stack = [start_id]
+        visited = set()
+        while stack:
+            curr = stack.pop()
+            if curr == target_id:
+                return True
+            if curr in visited:
+                continue
+            visited.add(curr)
+            stack.extend(pmap.get(curr, ()))
+        return False
 
     def visit(node, version, parent_id=None):
         version_element_counts[version] += 1
         content = node["content"]
         identity = (node["kind"], content)
         if identity not in element_ids:
-            id_counters[node["kind"]] += 1
-            prefix = {
-                "document": "root",
-                "heading": "h",
-                "paragraph": "p",
-                "sentence": "s",
-                "formula": "f",
-                "figure": "g",
-                "list": "l",
-                "list_item": "i",
-            }.get(node["kind"], "n")
-            element_id = f"{arxiv_id.replace('/', '-')}#{prefix}{id_counters[node['kind']]}"
+            element_id = _mint_element(node["kind"], content)
             element_ids[identity] = element_id
-            element_rows.append({
-                "element_id": element_id,
-                "arxiv_id": arxiv_id,
-                "kind": node["kind"],
-                "content": content,
-            })
         else:
-            element_id = element_ids[identity]
-        if parent_id is not None:
+            cand_id = element_ids[identity]
+            if (
+                parent_id is not None
+                and cand_id != parent_id
+                and _is_ancestor(version, cand_id, parent_id)
+            ):
+                element_id = _mint_element(node["kind"], content)
+            else:
+                element_id = cand_id
+        if parent_id is not None and element_id != parent_id:
             edge = (version, element_id, parent_id)
             if edge not in seen_edges:
                 seen_edges.add(edge)
+                parents_by_ver[version][element_id].add(parent_id)
                 hierarchy_rows.append({
                     "arxiv_id": arxiv_id,
                     "version": int(version.lstrip("v")),
