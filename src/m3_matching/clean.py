@@ -448,8 +448,8 @@ def preprocess_reference(row: dict, extra_s2: Optional[dict] = None) -> dict:
     if year is None:
         year = arxiv_year
 
-    ext_ids = extra_s2.get("externalIds") or {}
-    doi = clean_doi(extra_s2.get("doi") or ext_ids.get("DOI"))
+    ext_ids = extra_s2.get("externalIds") or extra_s2.get("external_ids") or {}
+    doi = clean_doi(extra_s2.get("doi") or ext_ids.get("DOI") or ext_ids.get("doi"))
     venue_info = clean_venue(extra_s2.get("venue"))
 
     return {

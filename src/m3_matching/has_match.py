@@ -52,23 +52,35 @@ TOP1_CANDIDATE_FEATURES = (
     "arxiv_in_raw",
     "doi_in_raw",
     "id_conflict",
-    # Title similarity signals
+    # Title similarity signals (canonical features.py + legacy test aliases)
     "title_exact",
+    "title_main_exact",
     "title_word_tfidf_cos",
+    "title_char_ngram_cos",
     "title_char_tfidf_cos",
+    "title_lcs_ratio",
     "title_jw",
+    "title_tok_jaccard",
     "title_token_jaccard",
+    "title_tok_containment",
     "title_bm25_rr",
     "raw_cand_title_cov",
     "title_len_ratio",
-    # Author signals
+    # Author & raw fallback signals
+    "first_surname_eq",
     "first_surname_jw",
     "surname_containment",
+    "surname_jaccard",
     "author_jaccard",
+    "raw_cand_surname_hit",
+    "raw_cand_year_hit",
     # Year / venue signals
     "year_diff_abs",
     "year_diff_arxiv",
+    "year_eq",
+    "year_within_2",
     "year_exact",
+    "venue_tok_jaccard",
     "venue_token_jaccard",
 )
 
@@ -163,6 +175,11 @@ def build_entry_meta_features(
     missing = req - set(pair_df.columns)
     if missing:
         raise ValueError(f"pair_df missing required columns: {sorted(missing)}")
+
+    if "label" in pair_df.columns:
+        pair_df = pair_df[pair_df["label"] >= 0]
+        if pair_df.empty:
+            return pd.DataFrame(), []
 
     df = pair_df.sort_values(
         by=["arxiv_id", "citation_key", score_col, "ref_arxiv_id"],

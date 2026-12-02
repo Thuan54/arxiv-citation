@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
-import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -268,7 +267,7 @@ def extract_publication_pairs(
             # 1. Identifiers
             arxiv_eq = 1.0 if c_aid in ep["arxivs"] else 0.0
             doi_eq = 1.0 if (e_doi and c_doi and e_doi == c_doi) else 0.0
-            arxiv_in_raw = 1.0 if (cp["aid_norm"] and cp["aid_norm"] in e_raw) else 0.0
+            arxiv_in_raw = 1.0 if (cp["aid_norm"] and f" {cp['aid_norm']} " in f" {e_raw} ") else 0.0
             id_conflict = 1.0 if (
                 (ep["arxivs"] and not arxiv_eq)
                 or (e_doi and c_doi and not doi_eq)
