@@ -4,7 +4,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-ROOT = Path.cwd()
+ROOT = Path(__file__).resolve().parents[1]
 
 MONITOR_ENABLED = False
 
@@ -20,6 +20,10 @@ PROCESSED_DIR = ROOT / "data/processed"
 ELEMENTS_FILE = PROCESSED_DIR / "elements.jsonl"
 HIERARCHY_FILE = PROCESSED_DIR / "hierarchy.jsonl"
 PARSED_VERSIONS_FILE = PROCESSED_DIR / "versions.jsonl"
+PARSED_DIR = ROOT / "data/parsed"
+BIBTEX_FILE = PARSED_DIR / "bibtex.jsonl"
+BIBTEX_ENTRIES_FILE = PARSED_DIR / "bibtex_entries.jsonl"
+BIBTEX_STATS_FILE = PARSED_DIR / "bibtex_stats.json"
 
 BATCH_SIZE = 50
 
@@ -56,7 +60,11 @@ IMAGE_EXTENSIONS = {
 
 # --- Semantic Scholar (reference metadata) ---------------------------------
 # Optional free API key: export S2_API_KEY=... before post-crawl enrichment.
-S2_API_KEY = os.environ.get("S2_API_KEY") or None
+S2_API_KEY = (
+    os.environ.get("S2_API_KEY")
+    or os.environ.get("SEMANTIC_SCHOLAR_API_KEY")
+    or None
+)
 S2_TIMEOUT = 30
 S2_MAX_ATTEMPTS = 5
 
