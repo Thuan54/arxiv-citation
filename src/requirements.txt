@@ -1,0 +1,20 @@
+# Core & Milestone 1 (Crawling)
+requests>=2.32.0
+python-dotenv>=1.0.0
+
+# Milestone 2 (Parsing & Parquet Export)
+numpy>=1.24.0
+pandas>=1.5.0
+pyarrow>=10.0.0
+
+# Milestone 3 (Classical ML Reference Matching, Evaluation & HF Publishing)
+scikit-learn>=1.3.0
+scipy>=1.11.0
+lightgbm>=4.0.0
+rapidfuzz>=3.0.0
+matplotlib>=3.7.0
+huggingface_hub>=0.20.0
+datasets>=2.16.0
+
+# Testing
+pytest>=7.0.0
