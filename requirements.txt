@@ -1,5 +1,0 @@
-requests==2.32.5
-dotenv
-pandas>=1.5
-pyarrow>=10
-pytest>=7
