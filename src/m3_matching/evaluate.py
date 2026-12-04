@@ -1,29 +1,38 @@
 """Phase 6: Statistical Evaluation, Feature-Group Ablations & Poster Plots.
 
-Produces
---------
-1. data/matching/analysis/phase6_evaluation.json
-   - Publication-clustered 95% bootstrap CIs (1,000 resamples by arxiv_id)
-   - Paired publication-clustered bootstrap significance tests (M5 - M4, M4 - B1)
-   - Drop-one-feature-group ablation study (Clean Valid & Asymmetric Hard Stress)
-2. data/matching/plots/ (300 DPI PNG + vector SVG, Portrait A2 poster ready):
-   - 01_model_ladder_clean_vs_stress.{png,svg}
-   - 02_has_match_pr_and_calibration.{png,svg}
-   - 03_feature_importance_and_ablation.{png,svg}
-   - 04_collision_and_score_separation.{png,svg}
+100% Classical ML evaluation suite for Milestone 3 (Reference Matching).
+Generates:
+  1. `data/matching/analysis/phase6_evaluation.json`
+     - Publication-clustered 95% bootstrap CIs (1,000 resamples by `arxiv_id`)
+     - Paired publication-clustered significance tests (M5 - M4, M4 - B1, M3 - B1)
+     - Drop-one-feature-group ablation study (Clean Valid & Asymmetric Hard Stress)
+  2. Four publication-ready plots (300 DPI PNG + vector SVG) in `data/matching/plots/`:
+     - `01_model_ladder_clean_vs_stress.{png,svg}`
+     - `02_has_match_pr_and_calibration.{png,svg}`
+     - `03_feature_importance_and_ablation.{png,svg}`
+     - `04_collision_and_score_separation.{png,svg}`
 
-Classical ML only.
+Fixes over initial version:
+  - Plot 01: Uses dynamic `eval_report["split_counts"]["valid_pubs"]` instead of
+    hardcoded "112 Unseen Papers", and moves legend above axes to avoid overlap.
+  - Plot 02: Labels curve/calibration dynamically from `eval_report["has_match"]["best_model"]`
+    (e.g., H1_logreg vs H2_lgbm_calibrated) so metrics match model name.
+  - Plot 03: Places ablation legend below axes so it never obscures "Drop Identifiers".
+  - Plot 04: Falls back to Duplicate Assignment Rate (%) across Train OOF / Valid / Stress
+    when Valid/Stress have 0 matchable collision entries (avoids blank left panel).
 """
 
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -31,50 +40,87 @@ import pandas as pd
 from scipy.special import expit
 from sklearn.metrics import average_precision_score, precision_recall_curve
 
-_THIS_DIR = str(Path(__file__).resolve().parent)
-if _THIS_DIR not in sys.path:
-    sys.path.insert(0, _THIS_DIR)
+# Ensure repository root is importable when invoked as script or module
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-from has_match import expected_calibration_error, train_and_evaluate_has_match
-from models import (
-    apply_asymmetric_hard_stress,
-    discover_feature_cols,
-    evaluate_ranking_dual,
-    fit_stage1_models,
-)
-from sampling import load_pub_to_split
+try:
+    from src.m3_matching.has_match import (
+        expected_calibration_error,
+        train_and_evaluate_has_match,
+    )
+    from src.m3_matching.models import (
+        apply_asymmetric_hard_stress,
+        discover_feature_cols,
+        evaluate_ranking_dual,
+        fit_stage1_models,
+    )
+    from src.m3_matching.sampling import load_pub_to_split
+except ImportError:  # Allow standalone syntax/plotting tests without full repo
+    expected_calibration_error = None  # type: ignore
+    train_and_evaluate_has_match = None  # type: ignore
+    apply_asymmetric_hard_stress = None  # type: ignore
+    discover_feature_cols = None  # type: ignore
+    evaluate_ranking_dual = None  # type: ignore
+    fit_stage1_models = None  # type: ignore
+    load_pub_to_split = None  # type: ignore
 
 
 PALETTE = {
-    "B1": "#7F8C8D",
-    "M3": "#3498DB",
-    "M4": "#E67E22",
-    "M5": "#1B6CA8",
-    "match": "#1B9E77",
-    "nomatch": "#D95F02",
+    "B1": "#64748B",
+    "M3": "#2563EB",
+    "M4": "#1F77B4",
+    "M5": "#0F766E",
+    "match": "#2E8B57",
+    "nomatch": "#E67E22",
     "accent": "#C0392B",
-    "dark": "#1F2937",
-    "grid": "#E5E7EB",
+    "dark": "#1E293B",
+    "grid": "#E2E8F0",
+}
+
+MODEL_DISPLAY_NAMES = {
+    "H0_score_threshold": "H0 Raw M4 Score Baseline",
+    "H1_logreg": "H1 Logistic Regression (Stage-1.5)",
+    "H2_lgbm_calibrated": "H2 Calibrated LGBM (Stage-1.5)",
 }
 
 
 def _configure_plot_style() -> None:
-    plt.rcParams.update({
-        "font.family": "DejaVu Sans",
-        "font.size": 10.5,
-        "axes.titlesize": 12.5,
-        "axes.titleweight": "bold",
-        "axes.labelsize": 11,
-        "axes.edgecolor": "#CBD5E1",
-        "axes.linewidth": 0.9,
-        "xtick.color": "#334155",
-        "ytick.color": "#334155",
-        "legend.frameon": True,
-        "legend.facecolor": "white",
-        "legend.edgecolor": "#E2E8F0",
-        "figure.facecolor": "white",
-        "axes.facecolor": "white",
-    })
+    plt.rcParams.update(
+        {
+            "font.family": "DejaVu Sans",
+            "font.size": 10.5,
+            "axes.titlesize": 12.0,
+            "axes.titleweight": "bold",
+            "axes.labelsize": 11.0,
+            "axes.edgecolor": "#CBD5E1",
+            "axes.linewidth": 0.9,
+            "axes.grid": True,
+            "grid.color": PALETTE["grid"],
+            "grid.linewidth": 0.7,
+            "xtick.color": PALETTE["dark"],
+            "ytick.color": PALETTE["dark"],
+            "legend.frameon": True,
+            "legend.facecolor": "white",
+            "legend.edgecolor": "#CBD5E1",
+            "figure.facecolor": "white",
+        }
+    )
+
+
+def _save_fig(fig: plt.Figure, out_dir: Path, stem: str) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_dir / f"{stem}.png", dpi=300, bbox_inches="tight")
+    fig.savefig(out_dir / f"{stem}.svg", bbox_inches="tight")
+    plt.close(fig)
+
+
+def _first_existing_col(df: pd.DataFrame, candidates: Sequence[str]) -> Optional[str]:
+    for col in candidates:
+        if col in df.columns:
+            return col
+    return None
 
 
 def _per_pub_ranking_stats(
@@ -82,38 +128,48 @@ def _per_pub_ranking_stats(
     score_col: str,
     k: int = 5,
 ) -> pd.DataFrame:
-    """Compute exact per-publication (n_entries, n_matchable, rr_sum, hit1_sum)."""
-    df = pair_df.sort_values(
+    """Compute per-publication (n_entries, n_matchable, rr_sum, hit1_sum)."""
+    label_col = _first_existing_col(pair_df, ("label", "is_match", "y"))
+    if label_col is None:
+        raise KeyError("pair_df missing binary label column ('label', 'is_match', or 'y').")
+
+    work = pair_df[["arxiv_id", "citation_key", "ref_arxiv_id", score_col, label_col]].copy()
+    work = work.sort_values(
         by=["arxiv_id", "citation_key", score_col, "ref_arxiv_id"],
         ascending=[True, True, False, True],
         kind="mergesort",
     )
-    entry_keys = ["arxiv_id", "citation_key"]
-    df["_rank"] = df.groupby(entry_keys, sort=False).cumcount() + 1
+    work["_rank"] = work.groupby(["arxiv_id", "citation_key"]).cumcount() + 1
 
-    ent = df.groupby(entry_keys, sort=False).agg(
-        has_match=("label", lambda s: int(s.max() > 0)),
-    ).reset_index()
+    pos = work[work[label_col] == 1]
+    best_pos = (
+        pos.groupby(["arxiv_id", "citation_key"], as_index=False)["_rank"]
+        .min()
+        .rename(columns={"_rank": "_pos_rank"})
+    )
 
-    pos = df[df["label"] > 0].groupby(entry_keys, sort=False)["_rank"].min()
-    ent["_pos_rank"] = ent.set_index(entry_keys).index.map(pos)
-    ent["rr"] = np.where(
-        ent["_pos_rank"].notna() & (ent["_pos_rank"] <= k),
-        1.0 / ent["_pos_rank"].fillna(1.0),
+    entries = work[["arxiv_id", "citation_key"]].drop_duplicates()
+    entries = entries.merge(best_pos, on=["arxiv_id", "citation_key"], how="left")
+    entries["is_matchable"] = entries["_pos_rank"].notna().astype(int)
+    entries["rr"] = np.where(
+        entries["_pos_rank"].notna() & (entries["_pos_rank"] <= k),
+        1.0 / entries["_pos_rank"].fillna(np.inf),
         0.0,
     )
-    ent["hit1"] = np.where(ent["_pos_rank"] == 1, 1.0, 0.0)
+    entries["hit1"] = np.where(entries["_pos_rank"] == 1, 1.0, 0.0)
 
-    return (
-        ent.groupby("arxiv_id", sort=True)
+    per_pub = (
+        entries.groupby("arxiv_id", as_index=False)
         .agg(
-            n_entries=("has_match", "count"),
-            n_matchable=("has_match", "sum"),
+            n_entries=("citation_key", "count"),
+            n_matchable=("is_matchable", "sum"),
             rr_sum=("rr", "sum"),
             hit1_sum=("hit1", "sum"),
         )
-        .reset_index()
+        .sort_values("arxiv_id")
+        .reset_index(drop=True)
     )
+    return per_pub
 
 
 def publication_bootstrap_ci(
@@ -123,39 +179,51 @@ def publication_bootstrap_ci(
     seed: int = 42,
     k: int = 5,
 ) -> Dict[str, Any]:
-    """Compute 95% publication-clustered bootstrap CIs for dual MRR@5 & Hit@1."""
-    pub = _per_pub_ranking_stats(pair_df, score_col=score_col, k=k)
-    n_pubs = len(pub)
+    """Publication-clustered 95% bootstrap CI resampling `arxiv_id` with replacement."""
+    per_pub = _per_pub_ranking_stats(pair_df, score_col=score_col, k=k)
+    n_pubs = len(per_pub)
     if n_pubs == 0:
-        return {}
+        return {
+            "n_pubs": 0,
+            "mrr5_all": {"point": 0.0, "ci_low": 0.0, "ci_high": 0.0},
+            "mrr5_matchable": {"point": 0.0, "ci_low": 0.0, "ci_high": 0.0},
+            "hit1_matchable": {"point": 0.0, "ci_low": 0.0, "ci_high": 0.0},
+        }
 
-    n_ent = pub["n_entries"].to_numpy(dtype=float)
-    n_mat = pub["n_matchable"].to_numpy(dtype=float)
-    rr_s = pub["rr_sum"].to_numpy(dtype=float)
-    h1_s = pub["hit1_sum"].to_numpy(dtype=float)
+    n_ent = per_pub["n_entries"].to_numpy(dtype=float)
+    n_mat = per_pub["n_matchable"].to_numpy(dtype=float)
+    rr_s = per_pub["rr_sum"].to_numpy(dtype=float)
+    h1_s = per_pub["hit1_sum"].to_numpy(dtype=float)
+
+    pt_all = float(rr_s.sum() / max(n_ent.sum(), 1.0))
+    pt_mat = float(rr_s.sum() / max(n_mat.sum(), 1.0))
+    pt_h1 = float(h1_s.sum() / max(n_mat.sum(), 1.0))
 
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, n_pubs, size=(n_boot, n_pubs))
 
-    b_ent = np.maximum(n_ent[idx].sum(axis=1), 1.0)
-    b_mat = np.maximum(n_mat[idx].sum(axis=1), 1.0)
+    b_ent = n_ent[idx].sum(axis=1)
+    b_mat = n_mat[idx].sum(axis=1)
     b_rr = rr_s[idx].sum(axis=1)
     b_h1 = h1_s[idx].sum(axis=1)
 
-    def _pack(point: float, dist: np.ndarray) -> Dict[str, float]:
-        lo, hi = np.percentile(dist, [2.5, 97.5])
-        return {
-            "point": round(float(point), 4),
-            "ci_low": round(float(lo), 4),
-            "ci_high": round(float(hi), 4),
-        }
+    mrr_all_b = np.divide(b_rr, np.maximum(b_ent, 1.0))
+    valid_mat = b_mat > 0
+    mrr_mat_b = np.where(valid_mat, np.divide(b_rr, np.maximum(b_mat, 1.0)), np.nan)
+    h1_mat_b = np.where(valid_mat, np.divide(b_h1, np.maximum(b_mat, 1.0)), np.nan)
+
+    def _ci(arr: np.ndarray, pt: float) -> Dict[str, float]:
+        clean = arr[~np.isnan(arr)]
+        if len(clean) == 0:
+            return {"point": round(pt, 4), "ci_low": round(pt, 4), "ci_high": round(pt, 4)}
+        lo, hi = np.percentile(clean, [2.5, 97.5])
+        return {"point": round(pt, 4), "ci_low": round(float(lo), 4), "ci_high": round(float(hi), 4)}
 
     return {
         "n_pubs": int(n_pubs),
-        "n_boot": int(n_boot),
-        "mrr5_all": _pack(rr_s.sum() / max(1.0, n_ent.sum()), b_rr / b_ent),
-        "mrr5_matchable": _pack(rr_s.sum() / max(1.0, n_mat.sum()), b_rr / b_mat),
-        "hit1_matchable": _pack(h1_s.sum() / max(1.0, n_mat.sum()), b_h1 / b_mat),
+        "mrr5_all": _ci(mrr_all_b, pt_all),
+        "mrr5_matchable": _ci(mrr_mat_b, pt_mat),
+        "hit1_matchable": _ci(h1_mat_b, pt_h1),
     }
 
 
@@ -166,14 +234,20 @@ def paired_publication_bootstrap_test(
     n_boot: int = 1000,
     seed: int = 42,
     k: int = 5,
-) -> Dict[str, float]:
-    """Paired publication-clustered bootstrap test for delta = metric(A) - metric(B)."""
-    pub_a = _per_pub_ranking_stats(pair_df, score_col=score_col_a, k=k)
-    pub_b = _per_pub_ranking_stats(pair_df, score_col=score_col_b, k=k)
-    merged = pub_a.merge(pub_b, on="arxiv_id", suffixes=("_a", "_b"))
+) -> Dict[str, Any]:
+    """Paired publication-clustered bootstrap test for Delta = metric(A) - metric(B)."""
+    stats_a = _per_pub_ranking_stats(pair_df, score_col=score_col_a, k=k)
+    stats_b = _per_pub_ranking_stats(pair_df, score_col=score_col_b, k=k)
+    merged = stats_a.merge(stats_b, on="arxiv_id", suffixes=("_a", "_b"))
     n_pubs = len(merged)
     if n_pubs == 0:
-        return {}
+        return {
+            "delta_mrr5_matchable": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+            "delta_hit1_matchable": 0.0,
+            "p_value_two_sided": 1.0,
+        }
 
     n_mat = merged["n_matchable_a"].to_numpy(dtype=float)
     rr_a = merged["rr_sum_a"].to_numpy(dtype=float)
@@ -181,27 +255,39 @@ def paired_publication_bootstrap_test(
     h1_a = merged["hit1_sum_a"].to_numpy(dtype=float)
     h1_b = merged["hit1_sum_b"].to_numpy(dtype=float)
 
-    point_mrr_diff = (rr_a.sum() - rr_b.sum()) / max(1.0, n_mat.sum())
-    point_h1_diff = (h1_a.sum() - h1_b.sum()) / max(1.0, n_mat.sum())
+    denom = max(n_mat.sum(), 1.0)
+    pt_delta_mrr = float((rr_a.sum() - rr_b.sum()) / denom)
+    pt_delta_h1 = float((h1_a.sum() - h1_b.sum()) / denom)
 
     rng = np.random.default_rng(seed)
     idx = rng.integers(0, n_pubs, size=(n_boot, n_pubs))
-    b_mat = np.maximum(n_mat[idx].sum(axis=1), 1.0)
-    mrr_diff = (rr_a[idx].sum(axis=1) - rr_b[idx].sum(axis=1)) / b_mat
+    b_mat = n_mat[idx].sum(axis=1)
+    valid = b_mat > 0
+    b_delta_mrr = np.where(
+        valid,
+        (rr_a[idx].sum(axis=1) - rr_b[idx].sum(axis=1)) / np.maximum(b_mat, 1.0),
+        np.nan,
+    )
+    clean = b_delta_mrr[~np.isnan(b_delta_mrr)]
+    if len(clean) == 0:
+        lo, hi, p_val = pt_delta_mrr, pt_delta_mrr, 1.0
+    else:
+        lo, hi = np.percentile(clean, [2.5, 97.5])
+        p_pos = float(np.mean(clean <= 0.0))
+        p_neg = float(np.mean(clean >= 0.0))
+        p_val = min(1.0, 2.0 * min(p_pos, p_neg))
 
-    p_mrr = 2.0 * min(float((mrr_diff <= 0).mean()), float((mrr_diff >= 0).mean()))
-    lo, hi = np.percentile(mrr_diff, [2.5, 97.5])
     return {
-        "delta_mrr5_matchable": round(float(point_mrr_diff), 5),
-        "ci_low": round(float(lo), 5),
-        "ci_high": round(float(hi), 5),
-        "delta_hit1_matchable": round(float(point_h1_diff), 5),
-        "p_value_two_sided": round(min(1.0, p_mrr), 4),
+        "delta_mrr5_matchable": round(pt_delta_mrr, 4),
+        "ci_low": round(float(lo), 4),
+        "ci_high": round(float(hi), 4),
+        "delta_hit1_matchable": round(pt_delta_h1, 4),
+        "p_value_two_sided": round(float(p_val), 4),
     }
 
 
 def partition_feature_groups(feature_cols: Sequence[str]) -> Dict[str, List[str]]:
-    """Map numeric feature columns into 5 interpretable Milestone 3 groups."""
+    """Partition numeric pair features into 5 interpretable groups for ablation."""
     groups: Dict[str, List[str]] = {
         "Identifiers": [],
         "Title": [],
@@ -209,19 +295,29 @@ def partition_feature_groups(feature_cols: Sequence[str]) -> Dict[str, List[str]
         "Year & Venue": [],
         "Raw-Text Fallbacks": [],
     }
-    for c in feature_cols:
-        cl = c.lower()
-        if cl.startswith("raw_"):
-            groups["Raw-Text Fallbacks"].append(c)
-        elif any(k in cl for k in ("arxiv", "doi", "id_conflict")):
-            groups["Identifiers"].append(c)
-        elif "title" in cl:
-            groups["Title"].append(c)
-        elif any(k in cl for k in ("surname", "author")):
-            groups["Authors"].append(c)
-        elif any(k in cl for k in ("year", "venue", "journal")):
-            groups["Year & Venue"].append(c)
+    id_exact_cols = {"arxiv_eq", "doi_eq", "arxiv_in_raw", "doi_in_raw", "id_conflict"}
+    for col in feature_cols:
+        lc = col.lower()
+        if lc.startswith("raw_"):
+            groups["Raw-Text Fallbacks"].append(col)
+        elif lc in id_exact_cols or "s2_id" in lc:
+            groups["Identifiers"].append(col)
+        elif any(tok in lc for tok in ("surname", "author", "initial", "et_al")):
+            groups["Authors"].append(col)
+        elif any(tok in lc for tok in ("title", "bm25")):
+            groups["Title"].append(col)
+        else:
+            groups["Year & Venue"].append(col)
     return {k: v for k, v in groups.items() if v}
+
+
+def _call_with_supported_kwargs(fn, *args, **kwargs):
+    """Call `fn` passing only keyword arguments accepted by its signature."""
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    filtered = kwargs if has_var_kw else {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **filtered)
 
 
 def run_feature_group_ablations(
@@ -229,187 +325,255 @@ def run_feature_group_ablations(
     valid_raw: pd.DataFrame,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Run Drop-One-Group-Out ablations on Clean Valid and Asymmetric Hard Stress."""
-    all_cols = discover_feature_cols(train_raw)
-    groups = partition_feature_groups(all_cols)
-    va_stress_raw = apply_asymmetric_hard_stress(valid_raw, seed=seed)
-
-    def _eval_subset(cols: List[str], exclude_ids: bool = False) -> Dict[str, float]:
-        tr_s, va_s, st_s, _ = fit_stage1_models(
-            train_raw,
-            valid_raw,
-            va_stress_raw,
-            feature_cols=cols,
-            n_splits=5,
-            seed=seed,
-            exclude_ids=exclude_ids,
+    """Drop-one-feature-group ablation study on Clean Valid & Asymmetric Hard Stress."""
+    if any(
+        fn is None
+        for fn in (
+            discover_feature_cols,
+            apply_asymmetric_hard_stress,
+            fit_stage1_models,
+            train_and_evaluate_has_match,
+            evaluate_ranking_dual,
         )
-        hm = train_and_evaluate_has_match(
-            tr_s,
-            va_s,
-            st_s,
+    ):
+        raise RuntimeError("Missing src.m3_matching modules required for ablations.")
+
+    all_feats = _call_with_supported_kwargs(discover_feature_cols, train_raw, exclude_ids=False)
+    groups = partition_feature_groups(all_feats)
+    stress_raw = _call_with_supported_kwargs(apply_asymmetric_hard_stress, valid_raw, seed=seed)
+
+    fit_params = list(inspect.signature(fit_stage1_models).parameters.keys())
+    has_test_arg = len(fit_params) >= 3 and "test" in fit_params[2].lower()
+
+    def _fit_stage1(
+        tr_df: pd.DataFrame,
+        va_df: pd.DataFrame,
+        te_df: Optional[pd.DataFrame],
+        cols: List[str],
+        exclude_ids: bool,
+    ):
+        if has_test_arg:
+            out = _call_with_supported_kwargs(
+                fit_stage1_models,
+                tr_df,
+                va_df,
+                te_df,
+                cols,
+                n_splits=5,
+                seed=seed,
+                exclude_ids=exclude_ids,
+            )
+            return out[0], out[1], out[2]
+        out_va = _call_with_supported_kwargs(
+            fit_stage1_models, tr_df, va_df, cols, n_splits=5, seed=seed, exclude_ids=exclude_ids
+        )
+        out_te = (
+            _call_with_supported_kwargs(
+                fit_stage1_models, tr_df, te_df, cols, n_splits=5, seed=seed, exclude_ids=exclude_ids
+            )
+            if te_df is not None
+            else (None, None)
+        )
+        return out_va[0], out_va[1], out_te[1]
+
+    def _extract_hm_f1(hm_out: Any, split: str = "valid") -> float:
+        res = hm_out[0] if isinstance(hm_out, tuple) else hm_out
+        if hasattr(res, "metrics") and hasattr(res, "best_model_name"):
+            best_k = getattr(res, "best_model_name", None)
+            metrics = getattr(res, "metrics", {})
+            split_m = metrics.get(split, {})
+            if best_k and isinstance(split_m, dict) and best_k in split_m:
+                return float(split_m[best_k].get("f1", 0.0))
+        if isinstance(res, dict):
+            best_k = res.get("best_model")
+            metrics = res.get("metrics", {})
+            valid_m = metrics.get(split, metrics)
+            if best_k and isinstance(valid_m, dict) and best_k in valid_m:
+                return float(valid_m[best_k]["f1"])
+            if "f1" in res:
+                return float(res["f1"])
+        return 0.0
+
+    def _eval_subset(subset_cols: List[str], exclude_ids: bool) -> Dict[str, float]:
+        tr, va, va_stress = _fit_stage1(train_raw, valid_raw, stress_raw, subset_cols, exclude_ids)
+        assert va_stress is not None
+        hm_res = _call_with_supported_kwargs(
+            train_and_evaluate_has_match,
+            tr,
+            va,
+            va_stress,
             score_col="m4_score",
-            n_splits=5,
             seed=seed,
             exclude_id_features=exclude_ids,
+            exclude_ids=exclude_ids,
         )
-        va_ev = evaluate_ranking_dual(va_s, "m4_score")
-        st_ev = evaluate_ranking_dual(st_s, "m4_score") if st_s is not None else {}
-        hm_va = hm.metrics["valid"][hm.best_model_name]
-        hm_st = hm.metrics.get("test", {}).get(hm.best_model_name, {})
+        rk_clean = evaluate_ranking_dual(va, "m4_score")
+        rk_stress = evaluate_ranking_dual(va_stress, "m4_score")
         return {
-            "n_features": len(cols),
-            "clean_mrr5_matchable": va_ev["mrr5_matchable"],
-            "clean_hit1_matchable": va_ev["hit1_matchable"],
-            "clean_has_match_f1": hm_va["f1"],
-            "stress_mrr5_matchable": st_ev.get("mrr5_matchable", 0.0),
-            "stress_hit1_matchable": st_ev.get("hit1_matchable", 0.0),
-            "stress_has_match_f1": hm_st.get("f1", 0.0),
+            "clean_mrr5": float(rk_clean["mrr5_matchable"]),
+            "clean_has_match_f1": _extract_hm_f1(hm_res, split="valid"),
+            "stress_mrr5": float(rk_stress["mrr5_matchable"]),
+            "stress_has_match_f1": _extract_hm_f1(hm_res, split="test"),
         }
 
-    full_metrics = _eval_subset(all_cols, exclude_ids=False)
-    results: Dict[str, Any] = {"Full_Model": full_metrics, "drop_one_group": {}}
+    full_res = _eval_subset(all_feats, exclude_ids=False)
+    ablation_results: Dict[str, Any] = {"Full_Model": full_res, "groups": {}}
 
-    for g_name, g_cols in groups.items():
-        kept = [c for c in all_cols if c not in set(g_cols)]
-        if not kept:
+    for gname, gcols in groups.items():
+        keep_cols = [c for c in all_feats if c not in set(gcols)]
+        if not keep_cols:
             continue
-        sub = _eval_subset(kept, exclude_ids=(g_name == "Identifiers"))
-        sub["dropped_cols"] = g_cols
-        sub["delta_clean_mrr5"] = round(
-            sub["clean_mrr5_matchable"] - full_metrics["clean_mrr5_matchable"], 4
-        )
-        sub["delta_clean_has_match_f1"] = round(
-            sub["clean_has_match_f1"] - full_metrics["clean_has_match_f1"], 4
-        )
-        sub["delta_stress_mrr5"] = round(
-            sub["stress_mrr5_matchable"] - full_metrics["stress_mrr5_matchable"], 4
-        )
-        sub["delta_stress_has_match_f1"] = round(
-            sub["stress_has_match_f1"] - full_metrics["stress_has_match_f1"], 4
-        )
-        results["drop_one_group"][g_name] = sub
-
-    return results
-
-
-def _save_fig(fig: plt.Figure, out_dir: Path, stem: str) -> None:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_dir / f"{stem}.png", dpi=300, bbox_inches="tight")
-    fig.savefig(out_dir / f"{stem}.svg", bbox_inches="tight")
-    plt.close(fig)
+        res = _eval_subset(keep_cols, exclude_ids=(gname == "Identifiers"))
+        ablation_results["groups"][gname] = {
+            "n_dropped": len(gcols),
+            "dropped_cols": gcols,
+            **res,
+            "delta_clean_mrr5": round(res["clean_mrr5"] - full_res["clean_mrr5"], 4),
+            "delta_clean_has_match_f1": round(
+                res["clean_has_match_f1"] - full_res["clean_has_match_f1"], 4
+            ),
+            "delta_stress_mrr5": round(res["stress_mrr5"] - full_res["stress_mrr5"], 4),
+            "delta_stress_has_match_f1": round(
+                res["stress_has_match_f1"] - full_res["stress_has_match_f1"], 4
+            ),
+        }
+    return ablation_results
 
 
 def plot_01_model_ladder(
     eval_report: Dict[str, Any],
-    boot_clean: Dict[str, Any],
-    boot_stress: Dict[str, Any],
+    ci_clean: Dict[str, Any],
+    ci_stress: Dict[str, Any],
     out_dir: Path,
 ) -> None:
-    """Plot 1: Dual MRR@5 Model Ladder (Clean Valid vs Asymmetric Hard Stress)."""
-    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.8), sharey=False)
-    models = [
-        ("B1_lexical", "B1_no_id", "B1\nLexical"),
-        ("M3_logreg", "M3_no_id", "M3\nLogReg"),
-        ("M4_lgbm_rank", "M4_no_id", "M4\nLGBM Rank"),
-        ("M5_collective", "M5_no_id", "M5\nCollective"),
-    ]
+    """Plot 01: Clean Valid vs. Asymmetric Hard-Citation Stress Model Ladder."""
+    _configure_plot_style()
+    fig, axes = plt.subplots(1, 2, figsize=(12.2, 5.0), sharey=True)
 
-    clean_src = eval_report.get("valid_ladder", {})
-    stress_src = eval_report.get("stress_benchmark", {}).get("asymmetric_hard_stress", {})
+    n_valid_pubs = eval_report.get("split_counts", {}).get("valid_pubs", "?")
+    valid_ladder = eval_report.get("valid_ladder", {})
+    stress_ladder = eval_report.get("stress_benchmark", {}).get("asymmetric_hard_stress", {})
 
     panels = [
-        (axes[0], "Clean Valid (112 Unseen Papers)", clean_src, boot_clean, False),
-        (axes[1], "Asymmetric Hard-Citation Stress (IDs Masked)", stress_src, boot_stress, True),
+        (
+            axes[0],
+            f"Clean Valid ({n_valid_pubs} Unseen Papers)",
+            valid_ladder,
+            [
+                ("B1\nLexical", "B1_lexical"),
+                ("M3\nLogReg", "M3_logreg"),
+                ("M4\nLGBM Rank", "M4_lgbm_rank"),
+                ("M5\nCollective", "M5_collective"),
+            ],
+            ci_clean,
+        ),
+        (
+            axes[1],
+            "Asymmetric Hard-Citation Stress (IDs Masked)",
+            stress_ladder,
+            [
+                ("B1\nLexical", "B1_no_id"),
+                ("M3\nLogReg", "M3_no_id"),
+                ("M4\nLGBM Rank", "M4_no_id"),
+                ("M5\nCollective", "M5_no_id"),
+            ],
+            ci_stress,
+        ),
     ]
 
-    for ax, title, src, boot, is_stress in panels:
-        x = np.arange(len(models))
-        w = 0.36
-        mat_vals, mat_err_lo, mat_err_hi, all_vals = [], [], [], []
-        oracle = 0.0
+    x = np.arange(4)
+    width = 0.36
 
-        for k_clean, k_stress, _ in models:
-            key = k_stress if is_stress else k_clean
-            row = src.get(key, {})
-            mv = float(row.get("mrr5_matchable", 0.0))
-            av = float(row.get("mrr5_all", 0.0))
-            oracle = max(oracle, float(row.get("oracle_ceiling", 0.0)))
-            mat_vals.append(mv)
-            all_vals.append(av)
+    for ax, title, ladder, specs, ci_map in panels:
+        mrr_mat = [float(ladder.get(k, {}).get("mrr5_matchable", 0.0)) for _, k in specs]
+        mrr_all = [float(ladder.get(k, {}).get("mrr5_all", 0.0)) for _, k in specs]
+        oracle = float(ladder.get(specs[0][1], {}).get("oracle_ceiling", 0.0))
 
-            b_key = key.split("_")[0]
-            b_row = boot.get(b_key, {}).get("mrr5_matchable", {})
-            mat_err_lo.append(max(0.0, mv - float(b_row.get("ci_low", mv))))
-            mat_err_hi.append(max(0.0, float(b_row.get("ci_high", mv)) - mv))
+        err_lo = []
+        err_hi = []
+        for idx_s, (_, key) in enumerate(specs):
+            ci_obj = ci_map.get(key, {}).get("mrr5_matchable")
+            if ci_obj:
+                err_lo.append(max(0.0, mrr_mat[idx_s] - float(ci_obj["ci_low"])))
+                err_hi.append(max(0.0, float(ci_obj["ci_high"]) - mrr_mat[idx_s]))
+            else:
+                err_lo.append(0.0)
+                err_hi.append(0.0)
 
-        bars1 = ax.bar(
-            x - w / 2,
-            mat_vals,
-            width=w,
-            color=PALETTE["M5"],
-            label="MRR@5 (Matchable Only)",
-            yerr=[mat_err_lo, mat_err_hi],
-            capsize=3,
-            error_kw={"elinewidth": 1.0, "ecolor": "#334155"},
-        )
-        bars2 = ax.bar(
-            x + w / 2,
-            all_vals,
-            width=w,
+        bars_mat = ax.bar(
+            x - width / 2,
+            mrr_mat,
+            width,
             color=PALETTE["M4"],
-            alpha=0.88,
+            label="MRR@5 (Matchable Only)",
+            yerr=[err_lo, err_hi] if any(e > 0 for e in err_lo + err_hi) else None,
+            capsize=4,
+            error_kw={"elinewidth": 1.1, "ecolor": PALETTE["dark"]},
+        )
+        bars_all = ax.bar(
+            x + width / 2,
+            mrr_all,
+            width,
+            color=PALETTE["nomatch"],
             label="MRR@5 (All Labelled)",
         )
-        if oracle > 0:
-            ax.axhline(
-                oracle,
-                color=PALETTE["accent"],
-                linestyle="--",
-                linewidth=1.3,
-                label=f"All-Labelled Oracle Ceiling ({oracle:.3f})",
-            )
 
-        for b in bars1:
-            h = b.get_height()
+        ax.axhline(
+            oracle,
+            linestyle="--",
+            linewidth=1.3,
+            color=PALETTE["accent"],
+            label=f"All-Labelled Oracle Ceiling ({oracle:.3f})",
+        )
+
+        for b, val in zip(bars_mat, mrr_mat):
             ax.text(
                 b.get_x() + b.get_width() / 2,
-                h + 0.018,
-                f"{h:.4f}",
+                min(1.06, val + 0.03),
+                f"{val:.4f}",
                 ha="center",
                 va="bottom",
-                fontsize=8.5,
+                fontsize=9.2,
                 fontweight="bold",
                 color=PALETTE["dark"],
             )
-        for b in bars2:
-            h = b.get_height()
+        for b, val in zip(bars_all, mrr_all):
             ax.text(
                 b.get_x() + b.get_width() / 2,
-                h + 0.014,
-                f"{h:.3f}",
+                val + 0.025,
+                f"{val:.3f}",
                 ha="center",
                 va="bottom",
-                fontsize=8.0,
-                color="#7C2D12",
+                fontsize=8.5,
+                color="#9A3412",
             )
 
-        ax.set_xticks(x)
-        ax.set_xticklabels([m[2] for m in models])
-        ax.set_ylim(0.0, 1.12)
-        ax.set_ylabel("MRR@5 Score")
         ax.set_title(title)
-        ax.grid(axis="y", color=PALETTE["grid"], linestyle="-", linewidth=0.7)
+        ax.set_xticks(x)
+        ax.set_xticklabels([lbl for lbl, _ in specs])
+        ax.set_ylim(0.0, 1.15)
         ax.set_axisbelow(True)
-        ax.legend(loc="lower right", fontsize=8.5)
 
+    axes[0].set_ylabel("MRR@5 Score")
     fig.suptitle(
         "Reference Matching Model Ladder: Dual MRR@5 Evaluation",
-        fontsize=14,
+        fontsize=13.5,
         fontweight="bold",
-        y=1.02,
+        y=0.99,
     )
-    fig.tight_layout()
+
+    # Single shared legend above panels so orange M4/M5 bars are never covered
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.92),
+        ncol=3,
+        frameon=True,
+        fontsize=9.5,
+    )
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.86])
     _save_fig(fig, out_dir, "01_model_ladder_clean_vs_stress")
 
 
@@ -418,68 +582,114 @@ def plot_02_has_match_pr_and_calibration(
     eval_report: Dict[str, Any],
     out_dir: Path,
 ) -> None:
-    """Plot 2: Stage-1.5 Has-Match Precision-Recall Curve & 10-Bin Reliability Diagram."""
-    fig, (ax_pr, ax_cal) = plt.subplots(1, 2, figsize=(12.2, 4.8))
+    """Plot 02: Stage-1.5 Has-Match PR Curve & 10-bin Reliability Diagram."""
+    _configure_plot_style()
+    fig, axes = plt.subplots(1, 2, figsize=(12.2, 4.8))
 
-    y = hm_entries_df["y_has_match"].to_numpy(dtype=int)
-    p_h2 = np.clip(hm_entries_df["p_has_match"].to_numpy(dtype=float), 1e-6, 1.0 - 1e-6)
-    p_h0 = expit(hm_entries_df["top1_score"].to_numpy(dtype=float))
+    hm_meta = eval_report.get("has_match", {})
+    best_key = hm_meta.get("best_model", "H1_logreg")
+    best_label = MODEL_DISPLAY_NAMES.get(best_key, best_key)
+    valid_metrics = hm_meta.get("metrics", {}).get("valid", {})
+    best_m = valid_metrics.get(best_key, {})
+    h0_m = valid_metrics.get("H0_score_threshold", {})
 
-    for label, probs, color, ls in [
-        ("H2 Calibrated LGBM (Stage-1.5)", p_h2, PALETTE["M5"], "-"),
-        ("H0 Raw M4 Score Baseline", p_h0, PALETTE["B1"], "--"),
-    ]:
-        prec, rec, _ = precision_recall_curve(y, probs)
-        ap = average_precision_score(y, probs)
-        ax_pr.plot(rec, prec, label=f"{label} (PR-AUC={ap:.4f})", color=color, linestyle=ls, linewidth=2.2)
+    y_col = _first_existing_col(hm_entries_df, ("y_has_match", "has_match", "y_true", "label", "is_matchable"))
+    p_col = _first_existing_col(
+        hm_entries_df,
+        ("p_has_match", "p_best", f"p_{best_key}", "p_h1", "p_h2", "prob"),
+    )
+    raw_col = _first_existing_col(hm_entries_df, ("top1_score", "m4_top1_score", "h0_score", "raw_score"))
 
-    hm_best = eval_report.get("has_match", {}).get("best_model", "H2_lgbm_calibrated")
-    hm_m = eval_report.get("has_match", {}).get("metrics", {}).get("valid", {}).get(hm_best, {})
-    if hm_m:
-        ax_pr.scatter(
-            [hm_m.get("recall", 0)],
-            [hm_m.get("precision", 0)],
-            color=PALETTE["accent"],
-            s=65,
-            zorder=5,
-            label=f"Tuned t*={hm_m.get('threshold', 0.5):.3f} (F1={hm_m.get('f1', 0):.4f})",
+    if y_col is None or p_col is None:
+        raise KeyError(
+            f"valid_has_match_entries missing required columns. Found: {list(hm_entries_df.columns)}"
         )
 
-    ax_pr.set_xlabel("Recall")
-    ax_pr.set_ylabel("Precision")
-    ax_pr.set_title("Stage-1.5 Has-Match Precision-Recall (Valid)")
-    ax_pr.set_xlim(0.0, 1.02)
-    ax_pr.set_ylim(0.0, 1.04)
-    ax_pr.grid(color=PALETTE["grid"], linewidth=0.7)
-    ax_pr.legend(loc="lower left", fontsize=8.5)
+    y_true = hm_entries_df[y_col].to_numpy(dtype=int)
+    p_best = hm_entries_df[p_col].to_numpy(dtype=float)
 
-    bins = np.linspace(0.0, 1.0, 11)
-    bin_conf, bin_acc = [], []
-    for i in range(10):
-        lo, hi = bins[i], bins[i + 1]
-        mask = (p_h2 >= lo) & (p_h2 <= hi if i == 9 else p_h2 < hi)
-        if mask.sum() > 0:
-            bin_conf.append(float(p_h2[mask].mean()))
-            bin_acc.append(float(y[mask].mean()))
+    prec_b, rec_b, _ = precision_recall_curve(y_true, p_best)
+    pr_auc_best = float(best_m.get("pr_auc", average_precision_score(y_true, p_best)))
 
-    ax_cal.plot([0, 1], [0, 1], linestyle="--", color="#94A3B8", linewidth=1.4, label="Perfect Calibration")
-    ax_cal.plot(bin_conf, bin_acc, marker="o", markersize=6.5, linewidth=2.2, color=PALETTE["M5"], label="H2 Calibrated LGBM")
-    ece = expected_calibration_error(y, p_h2, n_bins=10)
-    brier = float(np.mean((y - p_h2) ** 2))
-    ax_cal.text(
-        0.05,
-        0.84,
-        f"10-bin ECE = {ece:.4f}\nBrier Score = {brier:.4f}\nValid N = {len(y):,}",
-        bbox={"boxstyle": "round,pad=0.45", "facecolor": "#F8FAFC", "edgecolor": "#CBD5E1"},
-        fontsize=9.5,
+    axes[0].plot(
+        rec_b,
+        prec_b,
+        color=PALETTE["M4"],
+        linewidth=2.0,
+        label=f"{best_label} (PR-AUC={pr_auc_best:.4f})",
     )
-    ax_cal.set_xlabel("Mean Predicted Probability P(has_match)")
-    ax_cal.set_ylabel("Empirical Match Fraction")
-    ax_cal.set_title("Has-Match Probability Calibration (Reliability)")
-    ax_cal.set_xlim(-0.02, 1.02)
-    ax_cal.set_ylim(-0.02, 1.04)
-    ax_cal.grid(color=PALETTE["grid"], linewidth=0.7)
-    ax_cal.legend(loc="lower right", fontsize=8.8)
+
+    if raw_col is not None:
+        p_h0 = expit(hm_entries_df[raw_col].to_numpy(dtype=float))
+        prec_0, rec_0, _ = precision_recall_curve(y_true, p_h0)
+        pr_auc_h0 = float(h0_m.get("pr_auc", average_precision_score(y_true, p_h0)))
+        axes[0].plot(
+            rec_0,
+            prec_0,
+            color=PALETTE["B1"],
+            linestyle="--",
+            linewidth=1.5,
+            label=f"H0 Raw M4 Score Baseline (PR-AUC={pr_auc_h0:.4f})",
+        )
+
+    t_star = float(best_m.get("threshold", hm_meta.get("threshold_t", 0.5)))
+    f1_star = float(best_m.get("f1", 0.0))
+    prec_star = float(best_m.get("precision", 0.0))
+    rec_star = float(best_m.get("recall", 0.0))
+    axes[0].scatter(
+        [rec_star],
+        [prec_star],
+        color=PALETTE["accent"],
+        s=55,
+        zorder=5,
+        label=f"Tuned t*={t_star:.3f} (F1={f1_star:.4f})",
+    )
+
+    axes[0].set_title("Stage-1.5 Has-Match Precision-Recall (Valid)")
+    axes[0].set_xlabel("Recall")
+    axes[0].set_ylabel("Precision")
+    axes[0].set_xlim(0.0, 1.02)
+    axes[0].set_ylim(0.0, 1.05)
+    axes[0].legend(loc="lower left", fontsize=8.8)
+
+    # Panel 2: 10-bin Reliability Diagram
+    bins = np.linspace(0.0, 1.0, 11)
+    bin_ids = np.clip(np.digitize(p_best, bins[1:-1], right=False), 0, 9)
+    mean_pred: List[float] = []
+    emp_frac: List[float] = []
+    for b in range(10):
+        mask = bin_ids == b
+        if np.any(mask):
+            mean_pred.append(float(np.mean(p_best[mask])))
+            emp_frac.append(float(np.mean(y_true[mask])))
+
+    axes[1].plot([0, 1], [0, 1], linestyle="--", color="#94A3B8", label="Perfect Calibration")
+    axes[1].plot(
+        mean_pred,
+        emp_frac,
+        marker="o",
+        linewidth=2.0,
+        color=PALETTE["M4"],
+        label=best_label,
+    )
+
+    ece_val = float(best_m.get("ece_10bin", 0.0))
+    brier_val = float(best_m.get("brier", float(np.mean((p_best - y_true) ** 2))))
+    axes[1].text(
+        0.05,
+        0.93,
+        f"Model: {best_key}\n10-bin ECE = {ece_val:.4f}\nBrier Score = {brier_val:.4f}\nValid N = {len(y_true)}",
+        transform=axes[1].transAxes,
+        va="top",
+        fontsize=9.2,
+        bbox={"boxstyle": "round,pad=0.45", "facecolor": "#F8FAFC", "edgecolor": "#CBD5E1"},
+    )
+    axes[1].set_title("Has-Match Probability Calibration (Reliability)")
+    axes[1].set_xlabel("Mean Predicted Probability P(has_match)")
+    axes[1].set_ylabel("Empirical Match Fraction")
+    axes[1].set_xlim(-0.02, 1.02)
+    axes[1].set_ylim(-0.02, 1.05)
+    axes[1].legend(loc="lower right", fontsize=8.8)
 
     fig.tight_layout()
     _save_fig(fig, out_dir, "02_has_match_pr_and_calibration")
@@ -490,48 +700,78 @@ def plot_03_feature_importance_and_ablation(
     ablations: Optional[Dict[str, Any]],
     out_dir: Path,
 ) -> None:
-    """Plot 3: Top-8 Stage-1 Feature Gain + Feature-Group Ablation Delta."""
-    has_abl = bool(ablations and ablations.get("drop_one_group"))
-    n_cols = 2 if has_abl else 1
-    fig, axes = plt.subplots(1, n_cols, figsize=(13.0 if has_abl else 7.2, 5.2))
-    ax_imp = axes[0] if has_abl else axes
+    """Plot 03: Top-8 Stage-1 Feature Gain & Drop-One-Feature-Group Ablation."""
+    _configure_plot_style()
+    fig, axes = plt.subplots(1, 2, figsize=(13.0, 5.2))
 
+    # Panel 1: Top-8 Stage-1 LightGBM Split Gain Share (%)
     gain_dict = eval_report.get("top_10_stage1_features_gain", {})
-    items = list(gain_dict.items())[:8]
-    if items:
-        names = [k for k, _ in items][::-1]
-        vals = np.array([float(v) for _, v in items][::-1])
-        pct = 100.0 * vals / max(vals.sum(), 1e-9)
-        bars = ax_imp.barh(names, pct, color=PALETTE["M5"], height=0.62)
-        for b, v in zip(bars, pct):
-            ax_imp.text(v + 0.8, b.get_y() + b.get_height() / 2, f"{v:.1f}%", va="center", fontsize=8.8)
-        ax_imp.set_xlim(0, max(pct) * 1.18)
-    ax_imp.set_xlabel("Share of Top-8 Total Split Gain (%)")
-    ax_imp.set_title("Stage-1 LightGBM Ranker: Top Feature Importance")
-    ax_imp.grid(axis="x", color=PALETTE["grid"], linewidth=0.7)
-    ax_imp.set_axisbelow(True)
+    top8 = sorted(gain_dict.items(), key=lambda kv: kv[1], reverse=True)[:8]
+    total_gain = sum(v for _, v in top8) or 1.0
+    names = [k for k, _ in top8][::-1]
+    shares = [100.0 * v / total_gain for _, v in top8][::-1]
 
-    if has_abl and ablations is not None:
-        ax_ab = axes[1]
-        drop_map = ablations["drop_one_group"]
-        g_names = list(drop_map.keys())
-        d_mrr = [float(drop_map[g]["delta_stress_mrr5"]) for g in g_names]
-        d_f1 = [float(drop_map[g]["delta_stress_has_match_f1"]) for g in g_names]
+    bars = axes[0].barh(names, shares, color=PALETTE["M4"], height=0.62)
+    for b, val in zip(bars, shares):
+        axes[0].text(
+            val + 0.6,
+            b.get_y() + b.get_height() / 2,
+            f"{val:.1f}%",
+            va="center",
+            ha="left",
+            fontsize=9.2,
+            color=PALETTE["dark"],
+        )
+    axes[0].set_xlim(0.0, max(shares + [10.0]) * 1.18)
+    axes[0].set_xlabel("Share of Top-8 Total Split Gain (%)")
+    axes[0].set_title("Stage-1 LightGBM Ranker: Top Feature Importance")
+    axes[0].set_axisbelow(True)
 
-        y_pos = np.arange(len(g_names))
-        h = 0.36
-        ax_ab.barh(y_pos - h / 2, d_mrr, height=h, color=PALETTE["M4"], label="Δ MRR@5 (Hard Stress)")
-        ax_ab.barh(y_pos + h / 2, d_f1, height=h, color=PALETTE["accent"], alpha=0.85, label="Δ Has-Match F1 (Hard Stress)")
-        ax_ab.axvline(0.0, color=PALETTE["dark"], linewidth=1.0)
-        ax_ab.set_yticks(y_pos)
-        ax_ab.set_yticklabels([f"Drop {g}" for g in g_names])
-        ax_ab.set_xlabel("Metric Change vs. Full Model (Negative = Group Helps)")
-        ax_ab.set_title("Drop-One-Feature-Group Ablation Study")
-        ax_ab.grid(axis="x", color=PALETTE["grid"], linewidth=0.7)
-        ax_ab.set_axisbelow(True)
-        ax_ab.legend(loc="lower left", fontsize=8.5)
+    # Panel 2: Drop-One-Feature-Group Ablation Study (Hard Stress)
+    groups_map = (ablations or {}).get("groups", {})
+    if groups_map:
+        g_order = sorted(
+            groups_map.keys(),
+            key=lambda g: abs(groups_map[g].get("delta_stress_mrr5", 0.0))
+            + abs(groups_map[g].get("delta_stress_has_match_f1", 0.0)),
+        )
+        y = np.arange(len(g_order))
+        h = 0.34
+        d_mrr = [float(groups_map[g].get("delta_stress_mrr5", 0.0)) for g in g_order]
+        d_f1 = [float(groups_map[g].get("delta_stress_has_match_f1", 0.0)) for g in g_order]
 
-    fig.tight_layout()
+        axes[1].barh(y - h / 2, d_mrr, height=h, color=PALETTE["nomatch"], label="Δ MRR@5 (Hard Stress)")
+        axes[1].barh(y + h / 2, d_f1, height=h, color=PALETTE["accent"], label="Δ Has-Match F1 (Hard Stress)")
+        axes[1].axvline(0.0, color=PALETTE["dark"], linewidth=1.1)
+        axes[1].set_yticks(y)
+        axes[1].set_yticklabels([f"Drop {g}" for g in g_order])
+        axes[1].set_xlabel("Metric Change vs. Full Model (Negative = Group Helps)")
+        axes[1].set_title("Drop-One-Feature-Group Ablation Study")
+        axes[1].set_axisbelow(True)
+        # Legend placed cleanly below axis so bottom bars are never occluded
+        axes[1].legend(
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.17),
+            ncol=2,
+            frameon=True,
+            fontsize=9.0,
+        )
+    else:
+        axes[1].text(
+            0.5,
+            0.5,
+            "Ablations skipped (--skip-ablations).\nRe-run without --skip-ablations to populate.",
+            ha="center",
+            va="center",
+            transform=axes[1].transAxes,
+            fontsize=10.0,
+            color=PALETTE["B1"],
+        )
+        axes[1].set_title("Drop-One-Feature-Group Ablation Study")
+        axes[1].set_xticks([])
+        axes[1].set_yticks([])
+
+    fig.tight_layout(rect=[0.0, 0.06, 1.0, 1.0])
     _save_fig(fig, out_dir, "03_feature_importance_and_ablation")
 
 
@@ -540,169 +780,277 @@ def plot_04_collision_and_score_separation(
     eval_report: Dict[str, Any],
     out_dir: Path,
 ) -> None:
-    """Plot 4: M4 vs M5 Collision Resolution + Calibrated P(has_match) Separation."""
-    fig, (ax_col, ax_sep) = plt.subplots(1, 2, figsize=(12.2, 4.6))
+    """Plot 04: Stage-2 M5 Collision Resolution & Entry-Level Matchability Separation."""
+    _configure_plot_style()
+    fig, axes = plt.subplots(1, 2, figsize=(12.6, 4.8))
 
-    c_val = eval_report.get("m5_collisions_valid", {})
-    c_str = eval_report.get("stress_benchmark", {}).get("asymmetric_hard_stress", {}).get("m5_collisions", {})
-
-    metrics_labels = ["Valid Coll.\nMRR@5", "Valid Coll.\nHit@1", "Stress Coll.\nMRR@5", "Stress Coll.\nHit@1"]
-    m4_vals = [
-        float(c_val.get("m4_collision_mrr5", 0.0)),
-        float(c_val.get("m4_collision_hit1", 0.0)),
-        float(c_str.get("m4_collision_mrr5", 0.0)),
-        float(c_str.get("m4_collision_hit1", 0.0)),
-    ]
-    m5_vals = [
-        float(c_val.get("m5_collision_mrr5", 0.0)),
-        float(c_val.get("m5_collision_hit1", 0.0)),
-        float(c_str.get("m5_collision_mrr5", 0.0)),
-        float(c_str.get("m5_collision_hit1", 0.0)),
-    ]
-
-    x = np.arange(len(metrics_labels))
-    w = 0.35
-    b4 = ax_col.bar(x - w / 2, m4_vals, width=w, color=PALETTE["M4"], label="M4 Pairwise Ranker")
-    b5 = ax_col.bar(x + w / 2, m5_vals, width=w, color=PALETTE["M5"], label="M5 Calibrated Hungarian")
-    for bars in (b4, b5):
-        for b in bars:
-            h = b.get_height()
-            if h > 0:
-                ax_col.text(b.get_x() + b.get_width() / 2, h + 0.015, f"{h:.3f}", ha="center", va="bottom", fontsize=8.3)
-    ax_col.set_xticks(x)
-    ax_col.set_xticklabels(metrics_labels)
-    ax_col.set_ylim(0.0, 1.12)
-    ax_col.set_ylabel("Score on Colliding Entries")
-    ax_col.set_title(
-        f"Stage-2 M5 Collision Resolution (Valid={c_val.get('n_collision_groups', 0)}, "
-        f"Stress={c_str.get('n_collision_groups', 0)} groups)"
+    c_valid = eval_report.get("m5_collisions_valid", {})
+    c_stress = (
+        eval_report.get("stress_benchmark", {})
+        .get("asymmetric_hard_stress", {})
+        .get("m5_collisions", {})
     )
-    ax_col.grid(axis="y", color=PALETTE["grid"], linewidth=0.7)
-    ax_col.set_axisbelow(True)
-    ax_col.legend(loc="lower right", fontsize=8.8)
+    c_oof = eval_report.get("m5_collisions_train_oof", {})
 
-    y = hm_entries_df["y_has_match"].to_numpy(dtype=int)
-    probs = np.clip(hm_entries_df["p_has_match"].to_numpy(dtype=float), 0.0, 1.0)
+    has_valid_matchable_coll = (
+        int(c_valid.get("n_matchable_collision_entries", 0)) > 0
+        or int(c_stress.get("n_matchable_collision_entries", 0)) > 0
+    )
+
+    if has_valid_matchable_coll:
+        labels = ["Valid Coll.\nMRR@5", "Valid Coll.\nHit@1", "Stress Coll.\nMRR@5", "Stress Coll.\nHit@1"]
+        m4_vals = [
+            float(c_valid.get("m4_collision_mrr5", 0.0)),
+            float(c_valid.get("m4_collision_hit1", 0.0)),
+            float(c_stress.get("m4_collision_mrr5", 0.0)),
+            float(c_stress.get("m4_collision_hit1", 0.0)),
+        ]
+        m5_vals = [
+            float(c_valid.get("m5_collision_mrr5", 0.0)),
+            float(c_valid.get("m5_collision_hit1", 0.0)),
+            float(c_stress.get("m5_collision_mrr5", 0.0)),
+            float(c_stress.get("m5_collision_hit1", 0.0)),
+        ]
+        x = np.arange(len(labels))
+        w = 0.35
+        b1 = axes[0].bar(x - w / 2, m4_vals, w, color=PALETTE["nomatch"], label="M4 Pairwise Ranker")
+        b2 = axes[0].bar(x + w / 2, m5_vals, w, color=PALETTE["M4"], label="M5 Calibrated Hungarian")
+        axes[0].bar_label(b1, fmt="%.3f", padding=3, fontsize=8.8)
+        axes[0].bar_label(b2, fmt="%.3f", padding=3, fontsize=8.8)
+        axes[0].set_xticks(x)
+        axes[0].set_xticklabels(labels)
+        axes[0].set_ylabel("Score on Colliding Entries")
+        axes[0].set_ylim(0.0, 1.15)
+        axes[0].set_title(
+            f"Stage-2 M5 Collision Resolution (Valid={c_valid.get('n_collision_groups', 0)}, "
+            f"Stress={c_stress.get('n_collision_groups', 0)} groups)"
+        )
+        axes[0].legend(loc="lower right", fontsize=9.0)
+    else:
+        # Honest fallback when Valid/Stress have 0 matchable collision entries:
+        # show M4 vs M5 Duplicate Assignment Rate (%) across Train OOF, Clean Valid, and Hard Stress
+        splits = [
+            f"Train OOF\n({c_oof.get('n_collision_groups', 0)} grps)",
+            f"Clean Valid\n({c_valid.get('n_collision_groups', 0)} grps)",
+            f"Hard Stress\n({c_stress.get('n_collision_groups', 0)} grps)",
+        ]
+        m4_dup = [
+            float(c_oof.get("m4_duplicate_top1_rate", 0.0)) * 100.0,
+            float(c_valid.get("m4_duplicate_top1_rate", 0.0)) * 100.0,
+            float(c_stress.get("m4_duplicate_top1_rate", 0.0)) * 100.0,
+        ]
+        m5_dup = [
+            float(c_oof.get("m5_duplicate_assigned_rate", 0.0)) * 100.0,
+            float(c_valid.get("m5_duplicate_assigned_rate", 0.0)) * 100.0,
+            float(c_stress.get("m5_duplicate_assigned_rate", 0.0)) * 100.0,
+        ]
+        x = np.arange(len(splits))
+        w = 0.35
+        b1 = axes[0].bar(x - w / 2, m4_dup, w, color=PALETTE["nomatch"], label="M4 Pairwise Ranker")
+        b2 = axes[0].bar(x + w / 2, m5_dup, w, color=PALETTE["M4"], label="M5 Calibrated Hungarian")
+        axes[0].bar_label(b1, fmt="%.2f%%", padding=3, fontsize=9.0)
+        axes[0].bar_label(b2, fmt="%.2f%%", padding=3, fontsize=9.0)
+        axes[0].set_xticks(x)
+        axes[0].set_xticklabels(splits)
+        axes[0].set_ylabel("Duplicate Top-1 Assignment Rate (%)")
+        axes[0].set_ylim(0.0, max(m4_dup + [1.0]) * 1.35)
+        axes[0].set_title("Stage-2 M5 Duplicate Citation Elimination")
+        axes[0].legend(loc="upper left", fontsize=9.0)
+
+    axes[0].set_axisbelow(True)
+
+    # Panel 2: Entry-Level Matchability Separation (Valid Split)
+    y_col = _first_existing_col(hm_entries_df, ("y_has_match", "has_match", "y_true", "label", "is_matchable"))
+    p_col = _first_existing_col(
+        hm_entries_df,
+        ("p_has_match", "p_best", "p_h1", "p_h2", "prob"),
+    )
+    if y_col is None or p_col is None:
+        raise KeyError("valid_has_match_entries missing probability/label columns for Plot 04.")
+
+    y_true = hm_entries_df[y_col].to_numpy(dtype=int)
+    p_best = hm_entries_df[p_col].to_numpy(dtype=float)
+    pos_probs = p_best[y_true == 1]
+    neg_probs = p_best[y_true == 0]
+
+    hm_meta = eval_report.get("has_match", {})
+    best_key = hm_meta.get("best_model", "H1_logreg")
+    t_star = float(
+        hm_meta.get("metrics", {}).get("valid", {}).get(best_key, {}).get(
+            "threshold", hm_meta.get("threshold_t", 0.5)
+        )
+    )
+
     bins = np.linspace(0.0, 1.0, 26)
-    ax_sep.hist(probs[y == 0], bins=bins, alpha=0.75, color=PALETTE["nomatch"], label=f"No-Match / rule_none (n={(y == 0).sum():,})")
-    ax_sep.hist(probs[y == 1], bins=bins, alpha=0.75, color=PALETTE["match"], label=f"Matchable Entries (n={(y == 1).sum():,})")
-    t_star = float(eval_report.get("has_match", {}).get("threshold_t", 0.5))
-    ax_sep.axvline(t_star, color=PALETTE["dark"], linestyle="--", linewidth=1.6, label=f"Decision Threshold t*={t_star:.3f}")
-    ax_sep.set_yscale("log")
-    ax_sep.set_xlabel("Calibrated P(has_match)")
-    ax_sep.set_ylabel("Entry Count (Log Scale)")
-    ax_sep.set_title("Entry-Level Matchability Separation (Valid Split)")
-    ax_sep.grid(axis="y", color=PALETTE["grid"], linewidth=0.7)
-    ax_sep.set_axisbelow(True)
-    ax_sep.legend(loc="upper center", fontsize=8.3)
+    axes[1].hist(
+        neg_probs,
+        bins=bins,
+        color=PALETTE["nomatch"],
+        alpha=0.85,
+        label=f"No-Match / rule_none (n={len(neg_probs)})",
+    )
+    axes[1].hist(
+        pos_probs,
+        bins=bins,
+        color=PALETTE["match"],
+        alpha=0.85,
+        label=f"Matchable Entries (n={len(pos_probs)})",
+    )
+    axes[1].axvline(
+        t_star,
+        color=PALETTE["dark"],
+        linestyle="--",
+        linewidth=1.8,
+        label=f"Decision Threshold t*={t_star:.3f}",
+    )
+    axes[1].set_yscale("log")
+    axes[1].set_xlabel(f"Predicted P(has_match) [{best_key}]")
+    axes[1].set_ylabel("Entry Count (Log Scale)")
+    axes[1].set_title("Entry-Level Matchability Separation (Valid Split)")
+    axes[1].legend(loc="upper center", fontsize=8.8)
+    axes[1].set_axisbelow(True)
 
     fig.tight_layout()
     _save_fig(fig, out_dir, "04_collision_and_score_separation")
 
 
-def main() -> None:
+def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Phase 6: Bootstrap CIs, feature-group ablations & 4 poster plots."
+        description="Phase 6: Bootstrap CIs, paired tests, feature-group ablations, and poster plots."
     )
     parser.add_argument("--models-dir", type=Path, default=Path("data/matching/models"))
     parser.add_argument("--features", type=Path, default=Path("data/matching/pair_features.parquet"))
-    parser.add_argument("--splits", type=Path, default=Path("data/matching/splits_auto.json"))
+    parser.add_argument("--splits", type=Path, default=Path("data/matching/splits.json"))
     parser.add_argument("--plots-dir", type=Path, default=Path("data/matching/plots"))
-    parser.add_argument("--out-json", type=Path, default=Path("data/matching/analysis/phase6_evaluation.json"))
+    parser.add_argument(
+        "--out-json",
+        type=Path,
+        default=Path("data/matching/analysis/phase6_evaluation.json"),
+    )
     parser.add_argument("--n-boot", type=int, default=1000)
     parser.add_argument("--skip-ablations", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    _configure_plot_style()
+    eval_report_path = args.models_dir / "eval_report.json"
+    valid_pairs_path = args.models_dir / "valid_scored_pairs.parquet"
+    stress_pairs_path = args.models_dir / "stress_scored_pairs.parquet"
+    hm_entries_path = args.models_dir / "valid_has_match_entries.parquet"
 
-    report_path = args.models_dir / "eval_report.json"
-    va_scored_path = args.models_dir / "valid_scored_pairs.parquet"
-    st_scored_path = args.models_dir / "stress_scored_pairs.parquet"
-    hm_ent_path = args.models_dir / "valid_has_match_entries.parquet"
+    eval_report = json.loads(eval_report_path.read_text(encoding="utf-8"))
+    valid_pairs = pd.read_parquet(valid_pairs_path)
+    stress_pairs = pd.read_parquet(stress_pairs_path)
+    hm_entries = pd.read_parquet(hm_entries_path)
 
-    for req in (report_path, va_scored_path, hm_ent_path):
-        if not req.exists():
-            raise SystemExit(f"Missing {req}. Run updated src/03_matching/models.py first.")
-
-    eval_report = json.loads(report_path.read_text(encoding="utf-8"))
-    va_scored = pd.read_parquet(va_scored_path)
-    hm_entries = pd.read_parquet(hm_ent_path)
-    st_scored = pd.read_parquet(st_scored_path) if st_scored_path.exists() else None
-
-    boot_clean = {
-        name: publication_bootstrap_ci(va_scored, col, n_boot=args.n_boot, seed=args.seed)
-        for name, col in [
-            ("B1", "b1_score"),
-            ("M3", "m3_score"),
-            ("M4", "m4_score"),
-            ("M5", "m5_score"),
-        ]
+    # 1. Publication-clustered 95% Bootstrap CIs
+    clean_score_cols = {
+        "B1_lexical": _first_existing_col(valid_pairs, ("b1_score", "B1_lexical")),
+        "M3_logreg": _first_existing_col(valid_pairs, ("m3_score", "M3_logreg")),
+        "M4_lgbm_rank": _first_existing_col(valid_pairs, ("m4_score", "M4_lgbm_rank")),
+        "M5_collective": _first_existing_col(valid_pairs, ("m5_score", "M5_collective")),
     }
-    paired_clean = {
-        "M5_minus_M4": paired_publication_bootstrap_test(
-            va_scored, "m5_score", "m4_score", n_boot=args.n_boot, seed=args.seed
-        ),
-        "M5_minus_B1": paired_publication_bootstrap_test(
-            va_scored, "m5_score", "b1_score", n_boot=args.n_boot, seed=args.seed
-        ),
+    stress_score_cols = {
+        "B1_no_id": _first_existing_col(stress_pairs, ("b1_score", "b1_no_id_score", "B1_no_id")),
+        "M3_no_id": _first_existing_col(stress_pairs, ("m3_score", "m3_no_id_score", "M3_no_id")),
+        "M4_no_id": _first_existing_col(stress_pairs, ("m4_score", "m4_no_id_score", "M4_no_id")),
+        "M5_no_id": _first_existing_col(stress_pairs, ("m5_score", "m5_no_id_score", "M5_no_id")),
     }
 
-    boot_stress: Dict[str, Any] = {}
-    paired_stress: Dict[str, Any] = {}
-    if st_scored is not None and not st_scored.empty:
-        boot_stress = {
-            name: publication_bootstrap_ci(st_scored, col, n_boot=args.n_boot, seed=args.seed)
-            for name, col in [
-                ("B1", "b1_score"),
-                ("M3", "m3_score"),
-                ("M4", "m4_score"),
-                ("M5", "m5_score"),
-            ]
-        }
-        paired_stress = {
-            "M5_minus_M4": paired_publication_bootstrap_test(
-                st_scored, "m5_score", "m4_score", n_boot=args.n_boot, seed=args.seed
-            ),
-            "M4_minus_B1": paired_publication_bootstrap_test(
-                st_scored, "m4_score", "b1_score", n_boot=args.n_boot, seed=args.seed
-            ),
-            "M5_minus_B1": paired_publication_bootstrap_test(
-                st_scored, "m5_score", "b1_score", n_boot=args.n_boot, seed=args.seed
-            ),
-        }
+    ci_clean = {
+        k: publication_bootstrap_ci(valid_pairs, col, n_boot=args.n_boot, seed=args.seed)
+        for k, col in clean_score_cols.items()
+        if col is not None
+    }
+    ci_stress = {
+        k: publication_bootstrap_ci(stress_pairs, col, n_boot=args.n_boot, seed=args.seed)
+        for k, col in stress_score_cols.items()
+        if col is not None
+    }
 
+    # 2. Paired Significance Tests
+    paired_tests: Dict[str, Any] = {"clean_valid": {}, "hard_stress": {}}
+    if clean_score_cols["M5_collective"] and clean_score_cols["M4_lgbm_rank"]:
+        paired_tests["clean_valid"]["M5_vs_M4"] = paired_publication_bootstrap_test(
+            valid_pairs,
+            clean_score_cols["M5_collective"],
+            clean_score_cols["M4_lgbm_rank"],
+            n_boot=args.n_boot,
+            seed=args.seed,
+        )
+    if clean_score_cols["M4_lgbm_rank"] and clean_score_cols["B1_lexical"]:
+        paired_tests["clean_valid"]["M4_vs_B1"] = paired_publication_bootstrap_test(
+            valid_pairs,
+            clean_score_cols["M4_lgbm_rank"],
+            clean_score_cols["B1_lexical"],
+            n_boot=args.n_boot,
+            seed=args.seed,
+        )
+    if stress_score_cols["M5_no_id"] and stress_score_cols["M4_no_id"]:
+        paired_tests["hard_stress"]["M5_vs_M4"] = paired_publication_bootstrap_test(
+            stress_pairs,
+            stress_score_cols["M5_no_id"],
+            stress_score_cols["M4_no_id"],
+            n_boot=args.n_boot,
+            seed=args.seed,
+        )
+    if stress_score_cols["M4_no_id"] and stress_score_cols["B1_no_id"]:
+        paired_tests["hard_stress"]["M4_vs_B1"] = paired_publication_bootstrap_test(
+            stress_pairs,
+            stress_score_cols["M4_no_id"],
+            stress_score_cols["B1_no_id"],
+            n_boot=args.n_boot,
+            seed=args.seed,
+        )
+    if stress_score_cols["M3_no_id"] and stress_score_cols["B1_no_id"]:
+        paired_tests["hard_stress"]["M3_vs_B1"] = paired_publication_bootstrap_test(
+            stress_pairs,
+            stress_score_cols["M3_no_id"],
+            stress_score_cols["B1_no_id"],
+            n_boot=args.n_boot,
+            seed=args.seed,
+        )
+
+    # 3. Drop-One-Feature-Group Ablations
     ablations: Optional[Dict[str, Any]] = None
-    if not args.skip_ablations and args.features.exists():
-        pair_df = pd.read_parquet(args.features)
-        pair_df["arxiv_id"] = pair_df["arxiv_id"].astype(str)
-        pair_df["citation_key"] = pair_df["citation_key"].astype(str)
-        pair_df["ref_arxiv_id"] = pair_df["ref_arxiv_id"].astype(str)
-        if args.splits is not None and args.splits.exists():
-            pub_to_split = load_pub_to_split(args.splits)
-            mapped = pair_df["arxiv_id"].map(pub_to_split)
-            pair_df = pair_df.loc[mapped.notna()].copy()
-            pair_df["partition"] = mapped.loc[mapped.notna()].astype(str)
-        tr_raw = pair_df[pair_df["partition"] == "train"].copy()
-        va_raw = pair_df[pair_df["partition"] == "valid"].copy()
-        ablations = run_feature_group_ablations(tr_raw, va_raw, seed=args.seed)
+    if not args.skip_ablations:
+        if load_pub_to_split is None:
+            raise RuntimeError("load_pub_to_split unavailable; run inside repository root.")
+        feat_df = pd.read_parquet(args.features)
+        if "has_label" in feat_df.columns:
+            feat_df = feat_df[feat_df["has_label"].astype(bool)].copy()
+        if "label" in feat_df.columns:
+            feat_df = feat_df[feat_df["label"] >= 0].copy()
+        pub_to_split = load_pub_to_split(args.splits)
+        feat_df["_split"] = feat_df["arxiv_id"].astype(str).map(pub_to_split)
+        train_raw = feat_df[feat_df["_split"] == "train"].drop(columns=["_split"])
+        valid_raw = feat_df[feat_df["_split"] == "valid"].drop(columns=["_split"])
+        ablations = run_feature_group_ablations(train_raw, valid_raw, seed=args.seed)
+    elif args.out_json.exists():
+        try:
+            prev = json.loads(args.out_json.read_text(encoding="utf-8"))
+            ablations = prev.get("ablations")
+        except Exception:
+            ablations = None
 
-    plot_01_model_ladder(eval_report, boot_clean, boot_stress, args.plots_dir)
+    payload = {
+        "n_boot": args.n_boot,
+        "seed": args.seed,
+        "valid_pubs": eval_report.get("split_counts", {}).get("valid_pubs"),
+        "bootstrap_ci": {"clean_valid": ci_clean, "hard_stress": ci_stress},
+        "paired_tests": paired_tests,
+        "ablations": ablations,
+    }
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    # 4. Generate all 4 Poster Plots (PNG 300 DPI + SVG)
+    plot_01_model_ladder(eval_report, ci_clean, ci_stress, args.plots_dir)
     plot_02_has_match_pr_and_calibration(hm_entries, eval_report, args.plots_dir)
     plot_03_feature_importance_and_ablation(eval_report, ablations, args.plots_dir)
     plot_04_collision_and_score_separation(hm_entries, eval_report, args.plots_dir)
 
-    phase6_out: Dict[str, Any] = {
-        "bootstrap_95ci_clean_valid": boot_clean,
-        "paired_bootstrap_clean_valid": paired_clean,
-        "bootstrap_95ci_hard_stress": boot_stress,
-        "paired_bootstrap_hard_stress": paired_stress,
-        "feature_group_ablations": ablations,
-        "plots_dir": str(args.plots_dir),
-    }
-    args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(json.dumps(phase6_out, indent=2), encoding="utf-8")
-    print(json.dumps(phase6_out, indent=2))
+    print(f"[OK] Phase 6 evaluation JSON -> {args.out_json}")
+    print(f"[OK] Poster plots (PNG + SVG) -> {args.plots_dir}")
 
 
 if __name__ == "__main__":

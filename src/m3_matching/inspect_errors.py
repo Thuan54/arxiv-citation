@@ -137,13 +137,13 @@ def write_errors_and_collisions_report(
         if "p_has_match" in scored_df.columns
         else {}
     )
-    m5_assign_map = (
-        scored_df.drop_duplicates(subset=entry_keys)
-        .set_index(entry_keys)["m5_assigned_ref"]
-        .to_dict()
-        if "m5_assigned_ref" in scored_df.columns
-        else {}
-    )
+    m5_assign_map: Dict[Tuple[str, str], Optional[str]] = {}
+    if "m5_assigned_ref" in scored_df.columns:
+        for _, r in scored_df.drop_duplicates(subset=entry_keys).iterrows():
+            val = r["m5_assigned_ref"]
+            m5_assign_map[(str(r["arxiv_id"]), str(r["citation_key"]))] = (
+                None if val is None or pd.isna(val) else str(val)
+            )
 
     m4_misses: List[Dict[str, Any]] = []
     m5_misses: List[Dict[str, Any]] = []
@@ -555,12 +555,28 @@ def main() -> None:
         default=None,
         help="Score a completed human-audited CSV instead of generating reports.",
     )
-    parser.add_argument("--threshold", type=float, default=0.45)
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Has-Match threshold for --score-audit (defaults to eval_report.json threshold_t or 0.45).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     if args.score_audit is not None:
-        result = score_audit_csv(args.score_audit, has_match_threshold=args.threshold)
+        thresh = args.threshold
+        if thresh is None:
+            rep_path = args.models_dir / "eval_report.json"
+            if rep_path.exists():
+                try:
+                    rep = json.loads(rep_path.read_text(encoding="utf-8"))
+                    thresh = float(rep.get("has_match", {}).get("threshold_t", 0.45))
+                except Exception:
+                    thresh = 0.45
+            else:
+                thresh = 0.45
+        result = score_audit_csv(args.score_audit, has_match_threshold=thresh)
         print(json.dumps(result, indent=2))
         return
 

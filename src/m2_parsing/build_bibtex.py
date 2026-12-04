@@ -27,6 +27,14 @@ from pathlib import Path
 from bib_dedup import deduplicate_publication
 from jsonl_io import describe, iter_records
 
+try:
+    from ..config import ROOT
+    from ..reference_extractor import extract_raw_references
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from config import ROOT
+    from reference_extractor import extract_raw_references
+
 # The table has a single venue column called ``journal``. For conference
 # papers BibTeX uses ``booktitle`` instead; fall back to it so the column is
 # not empty for them. Set to False for a strict BibTeX ``journal`` field.
@@ -55,14 +63,6 @@ def table_rows(result: dict):
 
 def versions_of(record: dict) -> dict:
     """{version number: raw references}; extracts from latex_source_path if missing."""
-    try:
-        from reference_extractor import extract_raw_references
-    except ImportError:
-        import sys
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-        from reference_extractor import extract_raw_references
-
-    root = Path.cwd()
     out = {}
     for v in record.get("versions", []):
         ver_num = int(str(v.get("version", "v1")).lstrip("v"))
@@ -72,7 +72,7 @@ def versions_of(record: dict) -> dict:
             if source_path:
                 directory = Path(source_path)
                 if not directory.is_absolute():
-                    directory = root / directory
+                    directory = ROOT / directory
                 if directory.is_dir():
                     try:
                         refs = extract_raw_references(directory)

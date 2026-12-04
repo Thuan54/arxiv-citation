@@ -183,3 +183,12 @@ def export_tables(source_path=JSONL_FILE):
         "papers_with_venue": sum(1 for row in papers_table if row["venue"]),
         "s2_rows_loaded": len(s2_references),
     }
+
+
+def main():
+    summary = export_tables()
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

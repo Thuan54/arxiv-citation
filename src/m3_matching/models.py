@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 from scipy.optimize import linear_sum_assignment
+from scipy.special import expit
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GroupKFold
@@ -56,11 +57,14 @@ META_COLS = {
     "ref_arxiv_id",
     "partition",
     "split",
+    "source_pool",
     "label",
+    "has_label",
     "has_match",
     "source",
     "rule",
     "true_ref_arxiv_id",
+    "groundtruth_arxiv_id",
     "annotator",
     "confidence",
     "unsure",
@@ -82,9 +86,13 @@ POSITIVE_MONOTONE_PREFIXES = (
     "title_",
     "raw_cand_title",
     "raw_cand_surname",
+    "raw_cand_year",
     "first_surname",
+    "first_initial",
     "surname_",
-    "author_",
+    "author_jaccard",
+    "year_eq",
+    "year_within_2",
     "year_exact",
     "venue_",
 )
@@ -100,12 +108,14 @@ def discover_feature_cols(
     df: pd.DataFrame,
     drop_cols: Optional[Sequence[str]] = None,
 ) -> List[str]:
-    """Return numeric feature columns, excluding all ID/meta/target columns."""
+    """Return numeric feature columns, excluding all ID/meta/target/bool-flag columns."""
     exclude = set(META_COLS) | set(drop_cols or ())
     return [
         col
         for col in df.columns
-        if col not in exclude and pd.api.types.is_numeric_dtype(df[col])
+        if col not in exclude
+        and pd.api.types.is_numeric_dtype(df[col])
+        and not pd.api.types.is_bool_dtype(df[col])
     ]
 
 
@@ -115,7 +125,7 @@ def build_monotone_constraints(feature_cols: Sequence[str]) -> List[int]:
     for col in feature_cols:
         if col in NEGATIVE_MONOTONE_COLS:
             constraints.append(-1)
-        elif col.endswith("_len_ratio") or col.endswith("_diff"):
+        elif col.endswith("_diff"):
             constraints.append(0)
         elif any(col.startswith(pref) for pref in POSITIVE_MONOTONE_PREFIXES):
             constraints.append(1)
@@ -130,29 +140,30 @@ def compute_b1_lexical_score(
 ) -> np.ndarray:
     """Unsupervised lexical baseline combining title, author, year, and optional IDs."""
     score = np.zeros(len(df), dtype=float)
-    weights: List[Tuple[str, float]] = [
-        ("title_word_tfidf_cos", 2.5),
-        ("title_char_tfidf_cos", 1.5),
-        ("title_char_ngram_cos", 1.5),
-        ("title_jw", 1.5),
-        ("raw_cand_title_cov", 2.0),
-        ("title_bm25_rr", 1.0),
-        ("first_surname_jw", 1.5),
-        ("surname_containment", 1.2),
-        ("raw_cand_surname_hit", 1.0),
-        ("author_jaccard", 0.8),
-        ("year_exact", 0.4),
-        ("id_conflict", -2.5),
+    weight_groups: List[Tuple[Tuple[str, ...], float]] = [
+        (("title_word_tfidf_cos",), 2.5),
+        (("title_char_ngram_cos", "title_char_tfidf_cos"), 1.5),
+        (("title_lcs_ratio", "title_jw"), 1.5),
+        (("title_tok_jaccard", "title_token_jaccard"), 1.0),
+        (("raw_cand_title_cov",), 2.0),
+        (("title_bm25_rr",), 1.0),
+        (("first_surname_jw",), 1.5),
+        (("surname_containment",), 1.2),
+        (("raw_cand_surname_hit",), 1.0),
+        (("surname_jaccard", "author_jaccard"), 0.8),
+        (("year_eq", "year_exact"), 0.4),
+        (("id_conflict",), -2.5),
     ]
     if not exclude_ids:
-        weights.extend([
-            ("arxiv_eq", 5.0),
-            ("doi_eq", 4.5),
-            ("arxiv_in_raw", 2.5),
-            ("doi_in_raw", 2.0),
+        weight_groups.extend([
+            (("arxiv_eq",), 5.0),
+            (("doi_eq",), 4.5),
+            (("arxiv_in_raw",), 2.5),
+            (("doi_in_raw",), 2.0),
         ])
-    for col, w in weights:
-        if col in df.columns:
+    for aliases, w in weight_groups:
+        col = next((c for c in aliases if c in df.columns), None)
+        if col is not None:
             vals = np.nan_to_num(df[col].to_numpy(dtype=float), nan=0.0)
             score += w * vals
     return score
@@ -440,6 +451,19 @@ def _solve_all_pubs_assignment(
     return is_own, is_other_claim, assigned_ref_col
 
 
+def _compute_m5_scores(
+    p_pair: np.ndarray,
+    base_scores: np.ndarray,
+    is_own: np.ndarray,
+    is_other_claim: np.ndarray,
+    alpha: float,
+) -> np.ndarray:
+    """Compute non-negative collective M5 scores preserving Stage-1 tail ordering."""
+    discount = np.clip(1.0 - 0.5 * float(alpha) * is_other_claim.astype(float), 0.0, 1.0)
+    tie_break = 1e-6 * expit(np.clip(np.asarray(base_scores, dtype=float), -40.0, 40.0))
+    return p_pair * discount + float(alpha) * is_own.astype(float) + tie_break
+
+
 def apply_m5_collective(
     pair_df: pd.DataFrame,
     score_col: str = "m4_score",
@@ -458,10 +482,12 @@ def apply_m5_collective(
     p_pair = _compute_calibrated_pair_probs(df, score_col, p_has_col, temperature)
     is_own, is_other_claim, assigned_ref_col = _solve_all_pubs_assignment(df, p_pair, tau)
 
-    df["m5_score"] = (
-        p_pair
-        + float(alpha) * is_own.astype(float)
-        - 0.5 * float(alpha) * is_other_claim.astype(float)
+    df["m5_score"] = _compute_m5_scores(
+        p_pair,
+        df[score_col].to_numpy(dtype=float),
+        is_own,
+        is_other_claim,
+        alpha,
     )
     df["m5_assigned_ref"] = assigned_ref_col
     return df
@@ -664,6 +690,8 @@ def tune_m5_hyperparams(
     best_t_tau: Tuple[float, float] = (float(temperatures[0]), float(taus[0]))
     cached_best_solve: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None
 
+    base_scores = df[score_col].to_numpy(dtype=float)
+
     for temp in temperatures:
         p_pair = _compute_calibrated_pair_probs(df, score_col, p_has_col, temp)
         for tau in taus:
@@ -671,10 +699,8 @@ def tune_m5_hyperparams(
                 df, p_pair, tau
             )
             df["m5_assigned_ref"] = assigned_ref_col
-            df["m5_score"] = (
-                p_pair
-                + probe_alpha * is_own.astype(float)
-                - 0.5 * probe_alpha * is_other_claim.astype(float)
+            df["m5_score"] = _compute_m5_scores(
+                p_pair, base_scores, is_own, is_other_claim, probe_alpha
             )
             ev = evaluate_ranking_dual(
                 df, score_col="m5_score", assigned_ref_col="m5_assigned_ref"
@@ -701,10 +727,8 @@ def tune_m5_hyperparams(
     best_step2_key: Optional[Tuple[float, ...]] = None
     best_params: Dict[str, Any] = {}
     for alpha in alphas:
-        df["m5_score"] = (
-            p_pair
-            + float(alpha) * is_own.astype(float)
-            - 0.5 * float(alpha) * is_other_claim.astype(float)
+        df["m5_score"] = _compute_m5_scores(
+            p_pair, base_scores, is_own, is_other_claim, float(alpha)
         )
         ev = evaluate_ranking_dual(
             df, score_col="m5_score", assigned_ref_col="m5_assigned_ref"
@@ -765,27 +789,27 @@ def apply_asymmetric_hard_stress(
 
     parsed_title_cols = [
         c for c in noisy.columns
-        if any(
-            k in c
-            for k in (
-                "title_word",
-                "title_char",
-                "title_jw",
-                "title_token",
-                "title_jaccard",
-                "title_bm25",
-            )
-        )
+        if c.startswith("title_")
+        and c not in NO_ID_DROP_COLS
         and pd.api.types.is_numeric_dtype(noisy[c])
+    ]
+    parsed_title_sim_cols = [
+        c for c in parsed_title_cols
+        if c not in {"title_num_overlap", "title_bm25"}
     ]
     raw_title_cols = [
         c for c in noisy.columns
         if "raw_cand_title" in c and pd.api.types.is_numeric_dtype(noisy[c])
     ]
     all_title_cols = parsed_title_cols + raw_title_cols
-    author_cols = [
+    author_sim_cols = [
         c for c in noisy.columns
-        if any(k in c for k in ("surname", "author_"))
+        if any(k in c for k in ("surname", "author_jaccard"))
+        and pd.api.types.is_numeric_dtype(noisy[c])
+    ]
+    author_all_cols = [
+        c for c in noisy.columns
+        if any(k in c for k in ("surname", "author_", "first_initial"))
         and pd.api.types.is_numeric_dtype(noisy[c])
     ]
 
@@ -799,9 +823,13 @@ def apply_asymmetric_hard_stress(
     for pub_id, ref_id in zip(pos_sub["arxiv_id"].astype(str), pos_sub["ref_arxiv_id"].astype(str)):
         pub_claimed_refs.setdefault(pub_id, set()).add(ref_id)
 
+    year_flag_cols = [c for c in ("year_eq", "year_within_2", "year_exact") if c in noisy.columns]
+    tracked_cols = set(
+        all_title_cols + author_all_cols + year_flag_cols + ["year_diff_abs", "year_diff_arxiv"]
+    )
     col_arrays: Dict[str, np.ndarray] = {
         c: noisy[c].to_numpy(dtype=float).copy()
-        for c in set(all_title_cols + author_cols + ["year_diff_abs", "year_diff_arxiv", "year_exact"])
+        for c in tracked_cols
         if c in noisy.columns
     }
 
@@ -827,7 +855,7 @@ def apply_asymmetric_hard_stress(
             # Mode 1: Title-missing citation (physics/astronomy style) + shared first author
             for c in all_title_cols:
                 col_arrays[c][pos] = 0.0
-            for c in author_cols:
+            for c in author_sim_cols:
                 col_arrays[c][true_rows] *= float(rng.uniform(0.55, 0.80))
                 col_arrays[c][distractor] = min(
                     0.99, max(col_arrays[c][distractor], float(rng.uniform(0.85, 0.98)))
@@ -836,36 +864,56 @@ def apply_asymmetric_hard_stress(
             # Mode 2: Retitled preprint / same-author series distractor collision
             p_scale = float(rng.uniform(0.08, 0.28))
             r_scale = float(rng.uniform(0.30, 0.55))
-            for c in parsed_title_cols:
+            for c in parsed_title_sim_cols:
                 col_arrays[c][true_rows] *= p_scale
                 col_arrays[c][distractor] = min(
                     0.96, col_arrays[c][distractor] + float(rng.uniform(0.55, 0.80))
                 )
+            if "title_bm25" in col_arrays:
+                max_bm25 = float(np.max(col_arrays["title_bm25"][pos]))
+                col_arrays["title_bm25"][true_rows] *= p_scale
+                col_arrays["title_bm25"][distractor] = max(
+                    col_arrays["title_bm25"][distractor],
+                    max(1.5, max_bm25) * float(rng.uniform(0.75, 0.95)),
+                )
+            if "title_num_overlap" in col_arrays:
+                col_arrays["title_num_overlap"][true_rows] = 0.0
             for c in raw_title_cols:
                 col_arrays[c][true_rows] *= r_scale
                 col_arrays[c][distractor] = min(
                     0.96, col_arrays[c][distractor] + float(rng.uniform(0.45, 0.70))
                 )
-            for c in author_cols:
+            for c in author_sim_cols:
                 col_arrays[c][distractor] = min(
                     0.98, max(col_arrays[c][distractor], float(rng.uniform(0.75, 0.95)))
                 )
             for yc in ("year_diff_abs", "year_diff_arxiv"):
                 if yc in col_arrays:
                     col_arrays[yc][true_rows] += float(rng.choice([1.0, 2.0]))
-            if "year_exact" in col_arrays:
-                col_arrays["year_exact"][true_rows] = 0.0
+            for yfc in year_flag_cols:
+                col_arrays[yfc][true_rows] = 0.0
         elif u < 0.55:
             # Mode 3: Author parse failure + partial title truncation (raw-text fallback survives)
-            for c in author_cols:
+            for c in author_sim_cols:
                 col_arrays[c][true_rows] *= float(rng.uniform(0.05, 0.25))
                 col_arrays[c][distractor] = min(
                     0.95, max(col_arrays[c][distractor], float(rng.uniform(0.72, 0.92)))
                 )
-            for c in parsed_title_cols:
+            if "first_initial_match" in col_arrays:
+                col_arrays["first_initial_match"][pos] = 0.0
+            if "author_count_ratio" in col_arrays:
+                col_arrays["author_count_ratio"][true_rows] *= 0.2
+            for c in parsed_title_sim_cols:
                 col_arrays[c][true_rows] *= float(rng.uniform(0.25, 0.50))
                 col_arrays[c][distractor] = min(
                     0.92, col_arrays[c][distractor] + float(rng.uniform(0.38, 0.62))
+                )
+            if "title_bm25" in col_arrays:
+                max_bm25 = float(np.max(col_arrays["title_bm25"][pos]))
+                col_arrays["title_bm25"][true_rows] *= float(rng.uniform(0.25, 0.50))
+                col_arrays["title_bm25"][distractor] = max(
+                    col_arrays["title_bm25"][distractor],
+                    max(1.5, max_bm25) * float(rng.uniform(0.55, 0.80)),
                 )
 
     for c, arr in col_arrays.items():
@@ -1106,8 +1154,12 @@ def main() -> None:
     parser.add_argument(
         "--labels",
         type=Path,
-        default=Path("data/matching/auto_labels.jsonl"),
-        help="Optional labels JSONL to attach auto-label rule metadata.",
+        default=(
+            Path("data/matching/labels.jsonl")
+            if Path("data/matching/labels.jsonl").exists()
+            else Path("data/matching/auto_labels.jsonl")
+        ),
+        help="Optional labels JSONL to attach auto-label/manual rule metadata.",
     )
     parser.add_argument(
         "--out-dir",
@@ -1134,6 +1186,10 @@ def main() -> None:
     pair_df["arxiv_id"] = pair_df["arxiv_id"].astype(str)
     pair_df["citation_key"] = pair_df["citation_key"].astype(str)
     pair_df["ref_arxiv_id"] = pair_df["ref_arxiv_id"].astype(str)
+    if "has_label" in pair_df.columns:
+        pair_df = pair_df[pair_df["has_label"].astype(bool)].copy()
+    if "label" in pair_df.columns:
+        pair_df = pair_df[pair_df["label"] >= 0].copy()
 
     if args.splits is not None:
         pub_to_split = load_pub_to_split(args.splits)

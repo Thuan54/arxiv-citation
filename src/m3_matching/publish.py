@@ -356,8 +356,27 @@ def load_split_partitions(splits_path: Optional[Path]) -> Dict[str, str]:
         return {}
     payload = json.loads(splits_path.read_text(encoding="utf-8"))
     mapping: Dict[str, str] = {}
+
+    if isinstance(payload.get("partitions"), dict):
+        for part in VALID_PARTITIONS:
+            pdict = payload["partitions"].get(part, {})
+            if isinstance(pdict, dict):
+                for src in ("manual", "auto"):
+                    for pub in pdict.get(src, []):
+                        aid = clean_required_str(pub)
+                        if not aid:
+                            continue
+                        if aid in mapping and mapping[aid] != part:
+                            raise ValueError(
+                                f"Split leakage in {splits_path}: {aid} in both {mapping[aid]} and {part}"
+                            )
+                        mapping[aid] = part
+        if mapping:
+            return mapping
+
+    container = payload.get("splits") if isinstance(payload.get("splits"), dict) else payload
     for part in VALID_PARTITIONS:
-        pubs = payload.get(part)
+        pubs = container.get(part)
         if not isinstance(pubs, list):
             continue
         for pub in pubs:
@@ -369,6 +388,14 @@ def load_split_partitions(splits_path: Optional[Path]) -> Dict[str, str]:
                     f"Split leakage in {splits_path}: {aid} in both {mapping[aid]} and {part}"
                 )
             mapping[aid] = part
+    if mapping:
+        return mapping
+
+    if isinstance(payload.get("pub_to_split"), dict):
+        for pub, part in payload["pub_to_split"].items():
+            aid = clean_required_str(pub)
+            if aid and part in VALID_PARTITIONS:
+                mapping[aid] = str(part)
     return mapping
 
 
@@ -1149,10 +1176,10 @@ def render_dataset_card(
         "## Modeling Overview",
         "",
         "Reference matching uses a 100% classical ML pipeline (no LLMs or neural embeddings):",
-        "37 leak-free entry-reference similarity features (TF-IDF title cosine, character n-gram cosine,",
+        "36 leak-free entry-reference similarity features (TF-IDF title cosine, character n-gram cosine,",
         "within-publication BM25 rank, author surname Jaro-Winkler & containment, year proximity,",
         "identifier signals, and raw-BibTeX fallback coverage), a LightGBM LambdaRank stage-1 ranker,",
-        "a calibrated LightGBM `has_match` classifier with candidate-contention features, and a",
+        "a calibrated Stage-1.5 `has_match` classifier with candidate-contention features, and a",
         "two-step calibrated Hungarian collective assignment (M5) to resolve within-paper collisions.",
         "",
     ]
@@ -1302,6 +1329,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if splits_path is None:
         candidate_splits = [
             Path("data/matching/splits_auto.json"),
+            Path("data/matching/splits_600.json"),
             Path("data/matching/splits.json"),
         ]
         existing = [p for p in candidate_splits if p.exists()]

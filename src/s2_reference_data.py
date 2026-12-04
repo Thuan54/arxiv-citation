@@ -1,7 +1,10 @@
 """Read Semantic Scholar enrichment rows stored separately from paper data."""
 import json
 
-from config import S2_REFERENCES_FILE
+try:
+    from .config import S2_REFERENCES_FILE
+except ImportError:
+    from config import S2_REFERENCES_FILE
 
 
 def load_s2_references(path=None):
