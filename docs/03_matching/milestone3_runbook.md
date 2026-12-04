@@ -158,7 +158,7 @@ print("OK — Toàn bộ CSV đúng 22 cột!" if bad_rows == 0 else f"TỔNG C�
 Nếu phát hiện dòng lệch cột (21 hoặc 23 cột khiến `false` hoặc `hint_8` tràn vào `true_ref_arxiv_id`), chạy ngay:
 
 ```bash
-python fix_manual_sheets.py --sheets-dir data/matching/labelling/manual_sheets
+python -m src.m3_matching.fix_manual_sheets.py --sheets-dir data/matching/labelling/manual_sheets
 ```
 
 **2. Kiểm tra độ đồng thuận liên người gán nhãn (Cohen's $\kappa$, mục tiêu $\ge 0,90$):**
